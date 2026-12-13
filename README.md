@@ -67,7 +67,7 @@ PLA or PETG both work. If you use PETG, a textured PEI sheet gives the front a n
 1. Lay the **board** on the back of the **bezel**, glass down into the pocket, with **USB-C on the left and the MIC end on the right** as seen from the front. Screw it on with 4 × M2.5 screws. Don't overtighten.
 2. Slide the bezel and board into the front half from the back until the bezel sits in the bite, with the USB-C port lined up with its slot. Glue the bezel in a few spots.
 3. Glue the **tactile switch** into the pocket on the tower in the back half, actuator facing the top hole. Solder 2 wires to it, one to each side of the switch.
-4. Connect the switch to the **4-pin IO header** with the included 4-wire cable. Use the **IO21** wire and the **IO14** wire. The firmware drives IO14 LOW, so it acts as ground and you don't need a second cable.
+4. Connect the switch to the **UART header**: one leg to **RXD** (GPIO44), the diagonally opposite leg to **GND**. The serial monitor runs over USB, so these pins are free. To use the IO header instead (IO21 and IO14), change `PIN_BTN` and `PIN_BTN_GND` in `config.h`.
 5. Plug the **speaker** into the SPEAKER connector, then glue it face-down into the cradle on the back half.
 6. Push the **button** into the top hole of the back half from the outside until its three hooks click in behind the shell. To take it out again, squeeze the hooks together from the inside.
 7. Push the two halves together (the ring on the back half locates them) and drive the 3 × M3 screws in through the holes in the back half. The tower holds the switch under the button stem.
@@ -93,13 +93,21 @@ If the Serial Monitor shows "Audio NOT found", compare the codec start-up in `es
 
 ## Clock themes
 
-Tap the clock, then **MORE**, to pick one of five themes:
+Tap the clock, then **MORE**, to pick one of ten themes:
 
 - **Midnight:** huge angular digits on black, the character in the middle and a red alarm bar.
 - **Pixel jump:** a retro look in the style of the [AnimatedPixelClock](https://github.com/Keralots/AnimatedPixelClock) project. Blocky dot-matrix digits, and when the time changes the character runs under each changed digit and jumps up to bump it.
 - **Words:** the time written out, the way a child learns to say it: "TEN / twenty-three / in the morning". Inspired by the time-in-words clockface of the [Clockwise](https://github.com/jnthas/clockwise) project.
 - **World:** a map of the world with the night side shaded and the sun where it is overhead, updated every minute. Your town (the weather place) is the red dot; Cairo, New York and Tokyo show their time underneath. The map is made from [Natural Earth](https://www.naturalearthdata.com) (public domain) by `firmware/tools/make_world_map.py`.
 - **Block jump:** the hours and minutes on two blocks above a grassy ground. When a number changes, your character runs under that block, jumps and bumps it. The layout follows the [Clockwise](https://github.com/jnthas/cw-cf-0x01) jumping clockface; the drawing is this clock's own, and the character is whichever one you have loaded.
+
+The next five follow the look of the [Number Animations](https://www.aicssanimations.com/directory/Number-Animations) demos on aicssanimations.com, drawn from scratch for this screen:
+
+- **Odometer:** hours, minutes and seconds on mechanical drums that roll upwards; the last seconds drum is blue.
+- **Pomodoro:** a focus timer. Tap **START FOCUS** for 25 minutes of focus, then a 5-minute break (15 minutes after four sessions), with a chime at each change. The digits roll up as they count; the dots at the top show the four sessions. Tap **STOP** to stop. While no timer runs, it shows the clock.
+- **Launch:** the clock, and a countdown to the next alarm (or the end of a snooze) in DAYS / HRS / MIN / SEC boxes, where new numbers drop in. A rocket crosses the last 12 hours.
+- **Flip clock:** flip cards for the hours and minutes, and small ones for the seconds. The top half falls over the hinge, then the new bottom half lands.
+- **Nixie:** four glowing orange tubes in a wooden case, with a slight flicker. When the minute changes, the tubes run through their numbers and land left to right.
 
 The night clock is always black and dim.
 
@@ -124,10 +132,11 @@ Animations longer than 48 frames are thinned out, and more if everything togethe
 | Alarm setup | Tap WI-FI, then SET UP | The clock opens its own Wi-Fi network and shows its name and password. Join it with your phone, open the page it shows, pick your home Wi-Fi and type its password |
 | Alarm setup | Tap WI-FI, then SETTINGS PAGE | The clock shows a web address and a PIN. Open the address on a phone or PC on the same Wi-Fi to set the voice assistant's Azure details, and the few things that need a keyboard: the assistant's name and voices, the wake-up words and the weather place |
 | Clock | Hold a finger on the screen, ask a question, let go | A robot face listens, thinks and speaks the answer. A tap stops it talking; holding the screen stops it and listens to a new question. Needs Wi-Fi and the Azure details on the settings page |
-| Clock | Hold the top button for 1.5 s | Turn the alarm on or off |
-| Clock (at night) | Tap or press | Brighten the screen for 10 s |
-| Ringing | Press the top button or tap SNOOZE | Snooze for 5 min |
-| Ringing | Hold the top button, tap STOP, or tap anywhere else on the screen | Stop the alarm |
+| Clock | Hold the top button, ask a question, let go | Clocky answers, the same as holding the screen. Only when Clocky is set up |
+| Clock (dimmed or at night) | Tap the screen or press the top button | Wake the screen; this press does nothing else. Holding the button still talks to Clocky |
+| Clock (snoozing) | Press the top button | Cancel the snooze |
+| Ringing | Tap SNOOZE | Snooze for 5 min |
+| Ringing | Press the top button, tap STOP, or tap anywhere else on the screen | Stop the alarm |
 
 - The alarm starts quiet and gets louder over 30 seconds. The RGB LED pulses while it rings.
 - The alarm sound is chosen on the clock (tap it, then MORE): four tunes (Sunrise, Bells, Bounce, Gentle), or the assistant's voice saying your wake-up words every 15 seconds with the Sunrise tune in between. The voice needs Wi-Fi.

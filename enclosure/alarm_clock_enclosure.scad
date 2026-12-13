@@ -21,6 +21,9 @@
 //                  hooks click in. The other styles use a plain plunger
 //                  that goes in from the outside and is held by the clip
 //    "clip"      - U-shaped clip that slides into the button's groove
+//    "switch_adapter" - lets a small switch (6 x 6 mm) sit in the pocket
+//                  made for the 12 x 12 mm one, raised so the button still
+//                  reaches it. Exported flat side down, no supports
 //    "dial"      - big round cap that is glued onto the button
 //                  (button_style = "dial"): a low white puck that follows
 //                  the curve of the ball. Exported top face down, no supports
@@ -48,7 +51,7 @@
 // =====================================================================
 
 /* [View] */
-part = "assembled"; // [assembled, all, button_set, body, bezel, lid, button, clip, dial, hat, fit_test, check]
+part = "assembled"; // [assembled, all, button_set, body, bezel, lid, button, clip, dial, hat, switch_adapter, fit_test, check]
 show_body   = true;
 show_bezel  = true;
 show_lid    = true;
@@ -172,6 +175,9 @@ pre_gap     = 0.3;     // free play before the switch clicks
 sw_h        = 7.3;     // 12x12x7.3 tactile switch, base to actuator top
 sw_pocket   = 2;       // pocket depth for the switch body
 sw_pocket_w = 12.4;
+small_sw_w  = 6;       // switch_adapter: body of the small switch you use (6 x 6 mm)
+small_sw_h  = 3.85;    // switch_adapter: its height, bottom of the body to the top of its button
+small_sw_seat = 1.2;   // switch_adapter: how deep the small switch sits in it
 blk_w       = 18;
 blk_h       = 10;
 
@@ -600,6 +606,23 @@ module speaker_box() spk_frame() translate([-spk_h/2, -spk_w/2, spk_r-spk_t]) cu
 
 module switch_box() btn_frame() translate([-6, -6, sw_base]) cube([12, 12, sw_h]);
 
+// A square block that fits the 12 x 12 mm switch pocket and holds a small
+// switch on top, lifted so that its button ends up exactly where the big
+// switch's button was: the printed button then presses it as designed. The
+// four legs go out sideways along grooves on top, to solder the wires to.
+module switch_adapter() {
+  lift = sw_h - small_sw_h;                    // how much lower the small switch's top would be
+  h = lift + small_sw_seat;                    // the adapter's height
+  ow = sw_pocket_w - 0.4;                      // a little smaller than the pocket
+  assert(lift > 0, "this switch is as tall as the 12 x 12 one or taller: no adapter needed");
+  difference() {
+    translate([-ow/2, -ow/2, 0]) cube([ow, ow, h]);
+    translate([-(small_sw_w+0.3)/2, -(small_sw_w+0.3)/2, lift]) cube([small_sw_w+0.3, small_sw_w+0.3, small_sw_seat+1]);   // seat
+    for (sx = [-1, 1], sy = [-1, 1])           // grooves for the legs, bent outwards
+      translate([sx > 0 ? 0 : -ow, sy*2.25 - 0.6, h - 1]) cube([ow, 1.2, 2]);
+  }
+}
+
 // ---------------- Output ----------------
 if (part == "body") rotate([180, 0, 0]) body();
 else if (part == "bezel") translate([0, 0, z_pcb]) rotate([180, 0, 0]) bezel();
@@ -627,6 +650,7 @@ else if (part == "all") {
 }
 else if (part == "hat") hat();
 else if (part == "clip") clip();
+else if (part == "switch_adapter") switch_adapter();
 else if (part == "fit_test") translate([0, 0, -z_floor]) intersection() {
     bezel(hollow=false);
     // just the board's footprint + 4 mm, as thick as the glass pocket + the plate in front of it

@@ -22,7 +22,7 @@
 //    (riddles, guess the animal, a quiz). After it has spoken it listens
 //    for your reply by itself (MORE > Listen), so you can just talk
 //  - voice assistant "Clocky" through Azure AI Foundry: hold a finger on
-//    the clock, ask, let go. A robot face listens, thinks and speaks the
+//    the clock (or hold the top button), ask, let go. A robot face listens, thinks and speaks the
 //    answer in a child's voice; a tap stops it, holding asks again.
 //    Name, voice and both volumes are on the settings page
 //  - alarm sound chosen on the clock (alarm setup > MORE): four tunes, or Clocky
@@ -183,6 +183,7 @@ struct Prim { uint8_t arc; float a, b, c, d, e, f; };   // line: x0,y0,x1,y1   a
 struct GlyphDef { const Prim* p; uint8_t n; };
 struct GlyphSet { int w, h; float r, gap; bool oct; uint8_t* mask[10]; };   // digit masks in one size
 struct Btn { int x, y, w, h; };                              // touch area
+struct DigitAnim { int8_t cur = -1, prev = -1; uint32_t t0 = 0; };   // a digit sliding to its new value
 enum Size { SMALL, MEDIUM };                                 // label text size
 
 const RGB WHITE  = {255, 255, 255};
@@ -208,9 +209,15 @@ const Theme THEMES[] = {
   {"Words",      {0x00, 0x00, 0x00}, {0xFF, 0xFF, 0xFF}, {0xF2, 0xB1, 0x34}, {0x1B, 0x25, 0x45}, {0xF2, 0xB1, 0x34}},
   {"World",      {0x05, 0x10, 0x22}, {0xFF, 0xFF, 0xFF}, {0xD9, 0x2B, 0x2B}, {0xFF, 0xFF, 0xFF}, {0x6F, 0xE3, 0xFF}},
   {"Block jump", {0x00, 0x00, 0x00}, {0xFF, 0xFF, 0xFF}, {0xD9, 0x2B, 0x2B}, {0xFF, 0xFF, 0xFF}, {0x6F, 0xE3, 0xFF}},
+  {"Odometer",   {0x05, 0x05, 0x05}, {0xF4, 0xF4, 0xF5}, {0x3B, 0x82, 0xF6}, {0xFF, 0xFF, 0xFF}, {0x6F, 0xB0, 0xFF}},
+  {"Pomodoro",   {0x0B, 0x0F, 0x17}, {0xF1, 0xF5, 0xF9}, {0x3B, 0x82, 0xF6}, {0xFF, 0xFF, 0xFF}, {0x6F, 0xB0, 0xFF}},
+  {"Launch",     {0x07, 0x0A, 0x12}, {0xF1, 0xF5, 0xF9}, {0x3B, 0x82, 0xF6}, {0xFF, 0xFF, 0xFF}, {0x6F, 0xB0, 0xFF}},
+  {"Flip clock", {0x0B, 0x0F, 0x17}, {0xF8, 0xFA, 0xFC}, {0x3B, 0x82, 0xF6}, {0xFF, 0xFF, 0xFF}, {0x6F, 0xB0, 0xFF}},
+  {"Nixie",      {0x12, 0x0C, 0x08}, {0xFF, 0xE6, 0xC4}, {0xFF, 0x8A, 0x2B}, {0x1A, 0x10, 0x08}, {0xFF, 0x9A, 0x40}},
 };
 // new themes go at the end, so the number saved in flash keeps meaning the same theme
-const int THEME_COUNT = sizeof(THEMES) / sizeof(THEMES[0]), THEME_PIXEL = 1, THEME_WORDS = 2, THEME_WORLD = 3, THEME_BLOCK = 4;
+const int THEME_COUNT = sizeof(THEMES) / sizeof(THEMES[0]), THEME_PIXEL = 1, THEME_WORDS = 2, THEME_WORLD = 3, THEME_BLOCK = 4,
+          THEME_ODO = 5, THEME_POMO = 6, THEME_LAUNCH = 7, THEME_FLIP = 8, THEME_NIXIE = 9;
 const int THEME_SKY = -1;        // the sky scene (drawClock) is not in the list any more; its code is kept
 int themeIdx = 0;
 
@@ -1012,37 +1019,57 @@ static const uint8_t PIX_FONT[11][7] = {                          // 5 x 7 dots 
   {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},
   {0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10}};
 
-// one glyph, top-left at (x, y), each dot `dot` pixels, with a hairline between the dots of big glyphs
-void pixGlyph(int g, int x, int y, int dot, RGB c) {
-  int gap = dot >= 4 ? dot - 1 : dot;                               // small text is drawn solid, so it stays bright
+// one glyph, top-left at (x, y), each dot `dw` x `dh` pixels, with a hairline between the dots of big glyphs
+void pixGlyph(int g, float x, float y, float dw, float dh, RGB c) {
+  bool big = dw >= 4;                                               // small text is drawn solid, so it stays bright
   for (int r = 0; r < 7; r++)
     for (int col = 0; col < 5; col++)
-      if (PIX_FONT[g][r] & (0x10 >> col)) fb.fillRect(x + col * dot, y + r * dot, gap, gap, c888(c));
+      if (PIX_FONT[g][r] & (0x10 >> col)) {
+        int x0 = (int)(x + col * dw), y0 = (int)(y + r * dh);
+        int x1 = (int)(x + (col + 1) * dw) - big, y1 = (int)(y + (r + 1) * dh) - big;
+        fb.fillRect(x0, y0, x1 - x0, y1 - y0, c888(c));
+      }
 }
+void pixGlyph(int g, int x, int y, int dot, RGB c) { pixGlyph(g, (float)x, (float)y, (float)dot, (float)dot, c); }
 
+// the time fills the screen under the top line; when it changes it zooms out to make room
+// for the hero, who bumps the digits, then it zooms back in
 const int PIX_DOT = 11, PIX_TOP = 50, PIX_GROUND = 236;
-const int PIX_X[4] = {12, 78, 187, 253};                          // left edge of each time digit
-enum { PJ_IDLE, PJ_RUN, PJ_JUMP };
+const int PIX_X[4] = {12, 78, 187, 253};                          // left edge of each time digit, zoomed out
+const float PIXF_W = 12, PIXF_H = 27, PIXF_TOP = 34;               // zoomed in: tall dots, top line kept
+const int PIXF_X[4] = {6, 74, 186, 254};
+const float PIX_ZOOM_S = 0.6f;                                     // seconds to zoom out or in
+const uint32_t PIX_HOLD_MS = 1500;                                 // stays zoomed out this long after the last bump
+enum { PJ_IDLE, PJ_ZOOM, PJ_RUN, PJ_JUMP };
 struct PixelJump {
   bool ready; int8_t shown[4]; int8_t todo[4]; int count, at, phase;
-  uint32_t t0, lastMs, bumpMs[4]; float x; bool left, hit;
+  uint32_t t0, lastMs, bumpMs[4], doneMs; float x, zoom; bool left, hit;
 } pj;
+bool pixBusy = false;                                              // zooming, running, jumping or a digit hopping
 
 void drawClockPixel(const tm* t, uint32_t ms) {
   const Theme& th = THEMES[themeIdx];
   fb.fillScreen(c888(th.bg));
   int now[4] = {0, 0, 0, 0};
   if (t) { now[0] = t->tm_hour / 10; now[1] = t->tm_hour % 10; now[2] = t->tm_min / 10; now[3] = t->tm_min % 10; }
-  if (!pj.ready) { for (int i = 0; i < 4; i++) pj.shown[i] = now[i]; pj.x = 281; pj.phase = PJ_IDLE; pj.ready = true; pj.lastMs = ms; }
+  if (!pj.ready) {
+    for (int i = 0; i < 4; i++) pj.shown[i] = now[i];
+    pj.x = 281; pj.phase = PJ_IDLE; pj.zoom = 1; pj.doneMs = 0; pj.ready = true; pj.lastMs = ms;
+  }
   float dt = min(0.2f, (ms - pj.lastMs) / 1000.0f);
   pj.lastMs = ms;
 
-  // the hero's turn: which digits are out of date, left to right
+  // the hero's turn: which digits are out of date, left to right; zoom out first
   float jump = 0;
   if (pj.phase == PJ_IDLE) {
     pj.count = 0;
     for (int i = 0; i < 4; i++) if (pj.shown[i] != now[i]) pj.todo[pj.count++] = i;
-    if (pj.count) { pj.at = 0; pj.phase = PJ_RUN; }
+    if (pj.count) { pj.at = 0; pj.phase = PJ_ZOOM; }
+    else if (ms - pj.doneMs > PIX_HOLD_MS) pj.zoom = min(1.0f, pj.zoom + dt / PIX_ZOOM_S);   // all done: zoom back in
+  }
+  if (pj.phase == PJ_ZOOM) {
+    pj.zoom = max(0.0f, pj.zoom - dt / PIX_ZOOM_S);
+    if (pj.zoom == 0) pj.phase = PJ_RUN;
   }
   if (pj.phase == PJ_RUN) {
     float goal = PIX_X[pj.todo[pj.at]] + PIX_DOT * 2.5f;
@@ -1054,9 +1081,16 @@ void drawClockPixel(const tm* t, uint32_t ms) {
     float u = (ms - pj.t0) / 460.0f;
     int d = pj.todo[pj.at];
     if (u >= 0.5f && !pj.hit) { pj.shown[d] = now[d]; pj.bumpMs[d] = ms; pj.hit = true; }   // bump: the digit changes
-    if (u >= 1) { u = 1; pj.at++; pj.phase = pj.at < pj.count ? PJ_RUN : PJ_IDLE; }
+    if (u >= 1) { u = 1; pj.at++; pj.phase = pj.at < pj.count ? PJ_RUN : PJ_IDLE; pj.doneMs = ms; }
     jump = 4 * 34 * u * (1 - u);
   }
+  float z = pj.zoom * pj.zoom * (3 - 2 * pj.zoom);                // eased: 1 = full screen, 0 = room for the hero
+  // whole pixels, so every dot in a frame has the same size and the digits do not shimmer while zooming
+  float dw = roundf(PIX_DOT + (PIXF_W - PIX_DOT) * z), dh = roundf(PIX_DOT + (PIXF_H - PIX_DOT) * z);
+  float top = roundf(PIX_TOP + (PIXF_TOP - PIX_TOP) * z);
+  float ground = PIX_GROUND + 100 * z;                               // the hero sinks out of sight when zoomed in
+  pixBusy = pj.phase != PJ_IDLE || pj.zoom < 1;                     // the main loop draws faster while this moves
+  for (int i = 0; i < 4; i++) if (pj.bumpMs[i] && ms - pj.bumpMs[i] < 280) pixBusy = true;
 
   // top line: weather, date, next alarm
   bool wxNow = t && wx.ok && wx.day == t->tm_yday;
@@ -1078,17 +1112,20 @@ void drawClockPixel(const tm* t, uint32_t ms) {
   for (int i = 0; i < 4; i++) {
     uint32_t since = ms - pj.bumpMs[i];
     int hop = (pj.bumpMs[i] && since < 280) ? (int)(sinf(since / 280.0f * PI) * 12) : 0;
-    pixGlyph(pj.shown[i], PIX_X[i], PIX_TOP - hop, PIX_DOT, th.ink);
+    pixGlyph(pj.shown[i], roundf(PIX_X[i] + (PIXF_X[i] - PIX_X[i]) * z), top - hop, dw, dh, th.ink);
   }
-  if ((ms / 500) % 2 == 0)
-    for (int k = 0; k < 2; k++) fb.fillRect(155, PIX_TOP + (k ? 5 : 2) * PIX_DOT, PIX_DOT - 1, PIX_DOT - 1, c888(th.ink));
+  if ((ms / 500) % 2 == 0)                                          // square colon dots, centred on rows 2 and 5
+    for (int k = 0; k < 2; k++)
+      fb.fillRect((int)(160 - dw / 2), (int)(top + ((k ? 5 : 2) + 0.5f) * dh - dw / 2), (int)dw - 1, (int)dw - 1, c888(th.ink));
 
-  // the hero: the chosen character, or a little sun
+  // the hero: the chosen character, or a little sun; out of sight while the time is full screen
+  if (ground < 330) {
 #ifdef HAS_CHARACTER
-  if (hasChar()) drawChar(false, (int)pj.x, PIX_GROUND - (int)jump, pj.phase == PJ_IDLE ? 0 : ms, 255, pj.left);
-  else
+    if (hasChar()) drawChar(false, (int)pj.x, (int)(ground - jump), pj.phase == PJ_IDLE ? 0 : ms, 255, pj.left);
+    else
 #endif
-  drawSun(pj.x, PIX_GROUND - 20 - jump, 14, ms / 4000.0f, SUN, SUNRAY, pj.phase == PJ_JUMP ? 2 : 0);
+    drawSun(pj.x, ground - 20 - jump, 14, ms / 4000.0f, SUN, SUNRAY, pj.phase == PJ_JUMP ? 2 : 0);
+  }
 }
 
 // ---------------- Words clock ----------------
@@ -1411,6 +1448,400 @@ void drawRing(const tm* t, uint32_t ms) {
   label("SNOOZE", 105, 208, WHITE, MEDIUM);
   pill(204, 186, 100, 42, {0xC8, 0x1E, 0x1E});
   label("STOP", 254, 208, WHITE, MEDIUM);
+}
+
+// ---------------- Odometer, Pomodoro, Launch, Flip clock and Nixie themes ----------------
+// Looks taken from the "Number Animations" demos on aicssanimations.com (mechanical
+// odometer, Pomodoro focus timer, launch countdown, flip clock, Nixie tube counter);
+// drawn from scratch for this screen, no code from those demos is used.
+const RGB AC_BLUE = {0x3B, 0x82, 0xF6};
+const RGB BLACK = {0, 0, 0};
+bool themeBusy = false;                                            // something is moving: the main loop draws faster
+
+static inline float easeOut(float u) { u = constrain(u, 0.0f, 1.0f); return 1 - powf(1 - u, 4); }
+static inline float backOut(float u) {                              // overshoots a little, then settles
+  u = constrain(u, 0.0f, 1.0f) - 1;
+  return 1 + 2.2f * u * u * u + 1.2f * u * u;
+}
+
+// one digit mask centred on (cx, cy), squeezed vertically by sy around cy, only rows y0..y1-1
+void glyphClip(const GlyphSet& g, int d, float cx, float cy, RGB col, int y0, int y1, float sy = 1, int alpha = 255) {
+  const uint8_t* m = (d >= 0 && d <= 9) ? g.mask[d] : nullptr;
+  if (!m || sy <= 0.02f || alpha <= 0) return;
+  int ox = (int)lroundf(cx - g.w / 2.0f);
+  y0 = max(y0, 0); y1 = min(y1, SH);
+  for (int y = y0; y < y1; y++) {
+    int r = (int)floorf((y + 0.5f - cy) / sy + g.h / 2.0f);
+    if (r < 0 || r >= g.h) continue;
+    const uint8_t* row = m + r * g.w;
+    for (int i = 0; i < g.w; i++) if (row[i]) px(ox + i, y, col, alpha >= 255 ? row[i] : (row[i] * alpha) >> 8);
+  }
+}
+
+void drawMask(const uint8_t* m, int w, int h, int ox, int oy, RGB col, int alpha) {
+  if (!m || alpha <= 0) return;
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++) { int a = m[y * w + x]; if (a) px(ox + x, oy + y, col, (a * alpha) >> 8); }
+}
+
+float digitAnim(DigitAnim& a, int d, uint32_t ms, uint32_t dur) {   // 0..1, 1 = settled
+  if (a.cur < 0) { a.cur = a.prev = d; a.t0 = ms - dur; }
+  if (d != a.cur) { a.prev = a.cur; a.cur = d; a.t0 = ms; }
+  float u = (ms - a.t0) / (float)dur;
+  if (u < 1) themeBusy = true;
+  return min(u, 1.0f);
+}
+
+// digits and ':' centred on (cx, cy), each digit kept inside a window of 1.4 digit heights.
+// mode 0: a new digit rolls up from below. mode 1: it drops in from above and bounces
+void rollNumber(const GlyphSet& g, const char* s, DigitAnim* an, float cx, float cy, RGB col, RGB colonCol,
+                uint32_t ms, int mode) {
+  float gap = g.gap, adv = (g.w - 2) + gap, colonAdv = g.r * 2 + gap * 1.2f, total = -gap;
+  for (const char* p = s; *p; p++) total += isdigit((uint8_t)*p) ? adv : colonAdv;
+  float x = cx - total / 2, win = (g.h - 2) * 0.7f;
+  int y0 = (int)(cy - win), y1 = (int)(cy + win), k = 0;
+  for (const char* p = s; *p; p++) {
+    if (isdigit((uint8_t)*p)) {
+      int d = *p - '0';
+      DigitAnim& a = an[k++];
+      float u = digitAnim(a, d, ms, mode ? 380 : 420), dcx = x + (g.w - 2) / 2.0f;
+      if (u >= 1) glyphClip(g, d, dcx, cy, col, y0, y1);
+      else if (mode == 0) {
+        float e = easeOut(u), pitch = g.h * 1.05f;
+        glyphClip(g, a.prev, dcx, cy - e * pitch, col, y0, y1);
+        glyphClip(g, d, dcx, cy + (1 - e) * pitch, col, y0, y1);
+      } else {
+        int in = (int)(min(1.0f, u * 2.5f) * 255);
+        glyphClip(g, a.prev, dcx, cy + u * g.h * 0.5f, col, y0, y1, 1, 255 - in);
+        glyphClip(g, d, dcx, cy - (1 - backOut(u)) * g.h * 0.6f, col, y0, y1, 1, in);
+      }
+      x += adv;
+    } else {
+      if (*p == ':') {
+        float dy = (g.h - 2 - 2 * g.r) * 0.24f;
+        disc(x + g.r, cy - dy, g.r, colonCol); disc(x + g.r, cy + dy, g.r, colonCol);
+      }
+      x += colonAdv;
+    }
+  }
+}
+
+// fades rows y0..y0+band and y1-band..y1 into the background: digits roll out of sight softly
+void fadeRows(int x0, int x1, int y0, int y1, RGB bg, int band) {
+  for (int i = 0; i < band; i++) {
+    int a = 255 - 255 * i / band;
+    for (int x = x0; x < x1; x++) { px(x, y0 + i, bg, a); px(x, y1 - 1 - i, bg, a); }
+  }
+}
+
+// weather on the left, the date in the middle, the next alarm on the right
+void themeTopLine(const tm* t, RGB ink, RGB soft, RGB bg) {
+  bool wxNow = t && wx.ok && wx.day == t->tm_yday;
+  drawWx(16, 15, wxNow ? wxKind(wx.code) : WX_CLEAR, false, bg);
+  if (wxNow) drawTemps(34, 14, ink, bg);
+  char b[24];
+  if (t && dateKnown) { strftime(b, sizeof(b), "%a %d %b", t); label(b, 160, 14, ink); }
+  else if (!t) label("Tap to set the time", 160, 14, ink);
+  if (alarmOn && alarmDays) {
+    snprintf(b, sizeof(b), "%02d:%02d", alarmH, alarmM);
+    drawBell(248, 12, soft);
+    label(b, 288, 15, ink);
+  }
+}
+
+// ---- Odometer: hours, minutes and seconds on rolling drums ----
+void odoDrum(float x, float y, float w, float h, DigitAnim& an, int d, uint32_t ms, bool hot) {
+  RGB edge = hot ? mix(BLACK, AC_BLUE, 0.35f) : RGB{0x0A, 0x0A, 0x0A};
+  RGB mid  = hot ? mix(AC_BLUE, WHITE, 0.12f) : RGB{0x2A, 0x2A, 0x2A};
+  for (int r = 0; r < (int)h; r++) {                                // a cylinder: light in the middle, dark at the edges
+    float v = (r - h / 2) / (h / 2);
+    fb.fillRect((int)x, (int)y + r, (int)w, 1, c888(mix(edge, mid, 1 - v * v)));
+  }
+  float u = digitAnim(an, d, ms, 600), e = u * u * (3 - 2 * u), pitch = h * 0.74f, cy = y + h / 2;
+  RGB ink = hot ? WHITE : RGB{0xF4, 0xF4, 0xF5};
+  int prev = u < 1 ? an.prev : (d + 9) % 10, from[4] = {(prev + 9) % 10, prev, d, (d + 1) % 10};   // the drum turns upwards
+  for (int k = 0; k < 4; k++) glyphClip(gMid, from[k], x + w / 2, cy + (k - 1 - e) * pitch, ink, (int)y, (int)(y + h));
+  for (int r = 0; r < (int)h; r++) {                                // shade the top and bottom of the drum
+    float v = fabsf((r - h / 2) / (h / 2));
+    int a = (int)(v * v * v * 235);
+    if (a > 8) for (int i = 0; i < (int)w; i++) px((int)x + i, (int)y + r, BLACK, a);
+  }
+  fb.fillRect((int)x, (int)(cy - h * 0.12f), (int)w, 1, c888(mix(mid, WHITE, 0.08f)));   // faint highlight
+}
+
+void drawClockOdometer(const tm* t, uint32_t ms) {
+  const Theme& th = THEMES[themeIdx];
+  const RGB soft = {0x71, 0x71, 0x7A};
+  themeBusy = false;
+  fb.fillScreen(c888(th.bg));
+  themeTopLine(t, th.ink, soft, th.bg);
+  int v[6] = {0, 0, 0, 0, 0, 0};
+  if (t) { v[0] = t->tm_hour / 10; v[1] = t->tm_hour % 10; v[2] = t->tm_min / 10; v[3] = t->tm_min % 10; v[4] = t->tm_sec / 10; v[5] = t->tm_sec % 10; }
+  static DigitAnim an[6];
+  const float W = 40, H = 84, Y = 82;
+  const float X[6] = {16, 60, 118, 162, 220, 264};
+  rrect(7, Y - 9, 306, H + 18, 8, {0x1C, 0x1C, 0x1F});              // the housing, with a thin light rim
+  rrect(8, Y - 8, 304, H + 16, 7, {0x05, 0x05, 0x05});
+  for (int i = 0; i < 6; i++) odoDrum(X[i], Y, W, H, an[i], v[i], ms, i == 5);
+  for (int k = 0; k < 2; k++) {                                     // separators between the pairs
+    float sx = k ? 211 : 109;
+    disc(sx, Y + H * 0.36f, 3, soft); disc(sx, Y + H * 0.64f, 3, soft);
+  }
+  label("HRS", 58, Y + H + 26, soft); label("MIN", 160, Y + H + 26, soft); label("SEC", 262, Y + H + 26, soft);
+}
+
+// ---- Pomodoro: 25 minutes of focus, then a break; tap the button to start or stop ----
+enum { POMO_IDLE, POMO_FOCUS, POMO_BREAK };
+const uint32_t POMO_FOCUS_MS = 25 * 60000UL, POMO_BREAK_MS = 5 * 60000UL, POMO_LONG_MS = 15 * 60000UL;
+const Btn B_POMO = {70, 188, 180, 44};
+int pomoMode = POMO_IDLE, pomoDone = 0, pomoChime = 0;           // pomoDone: focus sessions finished, of four
+uint32_t pomoEndMs = 0, pomoLenMs = 0, pomoChimeMs = 0;
+
+void pomoStart(uint32_t ms, int mode) {
+  pomoMode = mode;
+  pomoLenMs = mode == POMO_FOCUS ? POMO_FOCUS_MS : pomoDone >= 4 ? POMO_LONG_MS : POMO_BREAK_MS;
+  pomoEndMs = ms + pomoLenMs;
+}
+
+void pomoTap(uint32_t ms) {
+  if (pomoMode != POMO_IDLE) { pomoMode = POMO_IDLE; return; }
+  if (pomoDone >= 4) pomoDone = 0;                                  // a new round of four
+  pomoStart(ms, POMO_FOCUS);
+}
+
+// runs every loop, on any screen: ends a session and plays a little chime
+void pomoUpdate(uint32_t ms) {
+  if (pomoMode != POMO_IDLE && (int32_t)(ms - pomoEndMs) >= 0) {
+    pomoChime = 3; pomoChimeMs = ms;
+    if (pomoMode == POMO_FOCUS) { pomoDone++; pomoStart(ms, POMO_BREAK); }
+    else pomoMode = POMO_IDLE;
+  }
+  if (pomoChime && ms - pomoChimeMs >= 260) { beep(pomoChime == 2 ? 2000 : 1600); pomoChime--; pomoChimeMs = ms; }
+}
+
+void drawClockPomodoro(const tm* t, uint32_t ms) {
+  const Theme& th = THEMES[themeIdx];
+  const RGB soft = {0x64, 0x74, 0x8B};
+  RGB ac = pomoMode == POMO_BREAK ? RGB{0x22, 0xC5, 0x5E} : AC_BLUE;
+  themeBusy = false;
+  fb.fillScreen(c888(th.bg));
+  char b[16];
+
+  // top row: what is running, the clock, the four sessions
+  const char* chip = pomoMode == POMO_FOCUS ? "Focus" : pomoMode == POMO_BREAK ? "Break" : "Ready";
+  rrect(10, 8, 92, 26, 13, mix(th.bg, ac, 0.18f));
+  float pulse = pomoMode ? 0.35f + 0.65f * (0.5f + 0.5f * cosf(ms / 2000.0f * 2 * PI)) : 1;
+  disc(26, 21, 4.5f, ac, (int)(255 * pulse));
+  label(chip, 64, 21, ac);
+  if (pomoMode != POMO_IDLE && t) { snprintf(b, sizeof(b), "%02d:%02d", t->tm_hour, t->tm_min); label(b, 160, 21, soft, MEDIUM); }
+  for (int i = 0; i < 4; i++) {
+    float cx = 248 + i * 20;
+    if (i < pomoDone + (pomoMode == POMO_FOCUS ? 1 : 0)) disc(cx, 21, 5, ac);
+    else { disc(cx, 21, 5, mix(th.bg, th.ink, 0.3f)); disc(cx, 21, 3.8f, th.bg); }
+  }
+
+  // the big number: time left, or the clock while nothing runs
+  uint32_t left = 0;
+  if (pomoMode != POMO_IDLE) {
+    left = (int32_t)(pomoEndMs - ms) > 0 ? pomoEndMs - ms : 0;
+    uint32_t s = (left + 999) / 1000;
+    snprintf(b, sizeof(b), "%02u:%02u", (unsigned)(s / 60), (unsigned)(s % 60));
+  } else if (t) snprintf(b, sizeof(b), "%02d:%02d", t->tm_hour, t->tm_min);
+  else snprintf(b, sizeof(b), "00:00");
+  static DigitAnim an[4];
+  const float cy = 100, win = (gBig.h - 2) * 0.7f;
+  rollNumber(gBig, b, an, 160, cy, th.ink, mix(th.bg, th.ink, 0.35f), ms, 0);
+  fadeRows(0, SW, (int)(cy - win), (int)(cy + win), th.bg, (int)(win * 0.3f));
+
+  // progress, and the button
+  if (pomoMode != POMO_IDLE) {
+    float prog = 1 - left / (float)pomoLenMs;
+    rrect(40, 160, 240, 6, 3, mix(th.bg, th.ink, 0.12f));
+    rrect(40, 160, max(6.0f, 240 * prog), 6, 3, ac);
+  } else label("25 min focus, then a 5 min break", 160, 163, soft);
+  bool on = pomoMode != POMO_IDLE;
+  rrect(B_POMO.x, B_POMO.y, B_POMO.w, B_POMO.h, 22, on ? mix(th.bg, th.ink, 0.12f) : ac);
+  label(on ? "STOP" : "START FOCUS", 160, B_POMO.y + 22, on ? th.ink : WHITE, MEDIUM);
+}
+
+// ---- Launch: the clock, and a countdown to the next alarm ----
+time_t nextAlarmTime(const tm& t) {
+  if (snoozeUntil) return snoozeUntil;
+  if (!alarmOn || !alarmDays) return 0;
+  for (int i = 0; i <= 7; i++) {
+    int wd = (t.tm_wday + i) % 7;
+    bool later = i > 0 || t.tm_hour * 60 + t.tm_min < alarmH * 60 + alarmM;
+    if (later && ((alarmDays >> wd) & 1)) {
+      tm a = t; a.tm_mday += i; a.tm_hour = alarmH; a.tm_min = alarmM; a.tm_sec = 0; a.tm_isdst = -1;
+      return mktime(&a);
+    }
+  }
+  return 0;
+}
+
+void drawRocket(float x, float y, uint32_t ms, bool flame) {
+  if (flame) { float f = 5 + 2.5f * sinf(ms / 45.0f); capsule(x - 13 - f, y, x - 10, y, 2.6f, ORANGE); }
+  capsule(x - 10, y - 5, x - 13, y - 9, 1.6f, RED);                // fins
+  capsule(x - 10, y + 5, x - 13, y + 9, 1.6f, RED);
+  capsule(x - 10, y, x + 5, y, 4.6f, {0xE5, 0xE7, 0xEB});           // body
+  disc(x + 7, y, 3.2f, RED);                                        // nose
+  disc(x - 1, y, 1.9f, AC_BLUE);                                    // window
+}
+
+void drawClockLaunch(const tm* t, uint32_t ms) {
+  const Theme& th = THEMES[themeIdx];
+  const RGB soft = {0x64, 0x74, 0x8B};
+  themeBusy = false;
+  fb.fillScreen(c888(th.bg));
+  themeTopLine(t, th.ink, soft, th.bg);
+  char b[16];
+  if (t) snprintf(b, sizeof(b), "%02d%c%02d", t->tm_hour, (ms / 500) % 2 ? ' ' : ':', t->tm_min);
+  else snprintf(b, sizeof(b), "00:00");
+  drawNumber(gMid, b, 160, 64, th.ink);
+
+  time_t now = time(nullptr), launch = t ? nextAlarmTime(*t) : 0;
+  long rem = launch > now ? (long)(launch - now) : 0;
+  label(launch ? (snoozeUntil ? "T-MINUS  -  SNOOZE ENDS" : "T-MINUS  -  WAKE-UP") : "NO LAUNCH SCHEDULED", 160, 104, soft);
+  int val[4] = {(int)(rem / 86400), (int)(rem / 3600 % 24), (int)(rem / 60 % 60), (int)(rem % 60)};
+  static const char* const UNIT[4] = {"DAYS", "HRS", "MIN", "SEC"};
+  static DigitAnim an[8];
+  for (int i = 0; i < 4; i++) {
+    float x = 12 + i * 76;
+    rrect(x, 118, 68, 58, 8, mix(th.bg, AC_BLUE, 0.22f));
+    rrect(x + 1, 119, 66, 56, 7, mix(th.bg, AC_BLUE, 0.12f));
+    snprintf(b, sizeof(b), "%02d", min(val[i], 99));
+    rollNumber(gSmall, b, an + 2 * i, x + 34, 147, AC_BLUE, AC_BLUE, ms, 1);
+    label(UNIT[i], (int)x + 34, 190, soft);
+  }
+
+  // the rocket crosses the last twelve hours before the launch
+  float prog = launch ? 1 - min(1.0f, rem / 43200.0f) : 0;
+  rrect(30, 220, 260, 4, 2, mix(th.bg, th.ink, 0.15f));
+  if (prog > 0) rrect(30, 220, 260 * prog, 4, 2, AC_BLUE);
+  disc(294, 222, 4, launch ? AC_BLUE : soft);
+  drawRocket(34 + 250 * prog, 222, ms, launch != 0);
+}
+
+// ---- Flip clock: cards whose top half falls over the hinge ----
+void flipCard(const GlyphSet& g, float x, float y, float w, float h, DigitAnim& an, int d, uint32_t ms) {
+  const RGB card = {0x1A, 0x2F, 0x54}, ink = {0xF8, 0xFA, 0xFC};
+  float u = digitAnim(an, d, ms, 620), hinge = y + h / 2, cx = x + w / 2, hh = h / 2, r = h * 0.07f;
+  int old = an.prev;
+  rrect(x + 1, y + 3, w, h, r, BLACK, 110);                         // shadow
+  rrect(x, y, w, h, r, card);
+  glyphClip(g, d, cx, hinge, ink, (int)y, (int)hinge);              // top: already the new digit
+  glyphClip(g, u < 1 ? old : d, cx, hinge, ink, (int)hinge, (int)(y + h));   // bottom: the old one until the flap lands
+  if (u < 1) {
+    if (u < 0.5f) {                                                 // the old top half falls towards us
+      float e = u / 0.5f, s = cosf(e * e * PI / 2);
+      RGB c = mix(card, BLACK, 0.45f * (1 - s)), k = mix(ink, BLACK, 0.45f * (1 - s));
+      rrect(x, hinge - hh * s, w, hh * s, r * s, c);
+      glyphClip(g, old, cx, hinge, k, (int)(hinge - hh * s), (int)hinge, s);
+    } else {                                                        // and the new bottom half lands
+      float e = (u - 0.5f) / 0.5f, s = min(1.0f, sinf(e * PI / 2) * 1.04f);
+      RGB c = mix(card, BLACK, 0.3f * (1 - s)), k = mix(ink, BLACK, 0.3f * (1 - s));
+      rrect(x, hinge, w, hh * s, r * s, c);
+      glyphClip(g, d, cx, hinge, k, (int)hinge, (int)(hinge + hh * s), s);
+    }
+  }
+  fb.fillRect((int)x, (int)hinge - 1, (int)w, 2, c888(mix(card, BLACK, 0.6f)));   // the hinge
+}
+
+void drawClockFlip(const tm* t, uint32_t ms) {
+  const Theme& th = THEMES[themeIdx];
+  const RGB soft = {0x64, 0x74, 0x8B};
+  themeBusy = false;
+  fb.fillScreen(c888(th.bg));
+  themeTopLine(t, th.ink, soft, th.bg);
+  int v[6] = {0, 0, 0, 0, 0, 0};
+  if (t) { v[0] = t->tm_hour / 10; v[1] = t->tm_hour % 10; v[2] = t->tm_min / 10; v[3] = t->tm_min % 10; v[4] = t->tm_sec / 10; v[5] = t->tm_sec % 10; }
+  static DigitAnim an[6];
+  const float X[4] = {8, 80, 174, 246};
+  for (int i = 0; i < 4; i++) flipCard(gBig, X[i], 42, 66, 122, an[i], v[i], ms);
+  disc(160, 86, 5, AC_BLUE); disc(160, 120, 5, AC_BLUE);
+  flipCard(gSmall, 116, 180, 42, 52, an[4], v[4], ms);               // seconds
+  flipCard(gSmall, 162, 180, 42, 52, an[5], v[5], ms);
+}
+
+// ---- Nixie: glowing orange numbers in glass tubes ----
+GlyphSet gNixie;
+const int NIX_PAD = 9;
+int nixGW = 0, nixGH = 0;
+uint8_t* nixGlow[10];                                              // blurred digits: the glow around the lit one
+uint8_t* nixAll = nullptr;                                         // all ten cathodes, faintly visible when unlit
+
+void buildNixie() {
+  buildGlyphs(gNixie, GLYPHS, 94, 2.4f, false, 1.1f);
+  int w = gNixie.w, h = gNixie.h, W = w + 2 * NIX_PAD, H = h + 2 * NIX_PAD, R = 4;
+  nixGW = W; nixGH = H;
+  uint16_t* a = (uint16_t*)allocBig(W * H * 2);
+  uint16_t* b = (uint16_t*)allocBig(W * H * 2);
+  nixAll = (uint8_t*)allocBig(w * h);
+  if (nixAll) memset(nixAll, 0, w * h);
+  for (int d = 0; d < 10; d++) {
+    nixGlow[d] = (uint8_t*)allocBig(W * H);
+    const uint8_t* m = gNixie.mask[d];
+    if (!a || !b || !nixGlow[d] || !m) continue;
+    memset(a, 0, W * H * 2);
+    for (int y = 0; y < h; y++)
+      for (int x = 0; x < w; x++) {
+        a[(y + NIX_PAD) * W + x + NIX_PAD] = m[y * w + x];
+        if (nixAll) nixAll[y * w + x] = max(nixAll[y * w + x], m[y * w + x]);
+      }
+    for (int pass = 0; pass < 2; pass++) {                          // two box blurs, across then down
+      for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+          int s = 0; for (int k = -R; k <= R; k++) { int q = x + k; if (q >= 0 && q < W) s += a[y * W + q]; }
+          b[y * W + x] = s / (2 * R + 1);
+        }
+      for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+          int s = 0; for (int k = -R; k <= R; k++) { int q = y + k; if (q >= 0 && q < H) s += b[q * W + x]; }
+          a[y * W + x] = s / (2 * R + 1);
+        }
+    }
+    for (int i = 0; i < W * H; i++) nixGlow[d][i] = (uint8_t)min(255, a[i] * 3);
+  }
+  free(a); free(b);
+}
+
+void nixieTube(float x, float y, float w, float h, int d, float bright) {
+  const RGB glow = {0xFF, 0x8A, 0x2B}, core = {0xFF, 0xE6, 0xC4};
+  float cx = x + w / 2, cy = y + h / 2;
+  rrect(x, y, w, h, 16, {0x0D, 0x09, 0x07});                        // the glass
+  disc(cx, cy, w * 0.42f, glow, 18);
+  drawMask(nixAll, gNixie.w, gNixie.h, (int)lroundf(cx - gNixie.w / 2.0f), (int)lroundf(cy - gNixie.h / 2.0f), {0x5A, 0x3C, 0x28}, 70);
+  if (d >= 0) {
+    drawMask(nixGlow[d], nixGW, nixGH, (int)lroundf(cx - nixGW / 2.0f), (int)lroundf(cy - nixGH / 2.0f), glow, (int)(200 * bright));
+    glyphClip(gNixie, d, cx, cy, core, (int)y, (int)(y + h), 1, (int)(255 * bright));
+  }
+  for (int my = (int)y + 10; my < y + h - 8; my += 6)               // the anode mesh in front
+    for (int mx = (int)x + 6 + ((my / 6) % 2) * 3; mx < x + w - 5; mx += 6) px(mx, my, BLACK, 110);
+  capsule(x + 8, y + 18, x + 8, y + h - 18, 1.3f, WHITE, 26);      // a glint on the glass
+}
+
+void drawClockNixie(const tm* t, uint32_t ms) {
+  const Theme& th = THEMES[themeIdx];
+  const RGB soft = {0x9C, 0x7A, 0x5C};
+  themeBusy = false;
+  fb.fillScreen(c888(th.bg));
+  themeTopLine(t, th.ink, soft, th.bg);
+  rrect(4, 34, 312, 172, 10, {0x2A, 0x1D, 0x14});                  // the wooden case
+  for (int r = 0; r < 164; r++) fb.fillRect(10, 38 + r, 300, 1, c888(mix({0x2A, 0x1D, 0x14}, {0x12, 0x0C, 0x08}, r / 163.0f)));
+  int v[4] = {0, 0, 0, 0};
+  if (t) { v[0] = t->tm_hour / 10; v[1] = t->tm_hour % 10; v[2] = t->tm_min / 10; v[3] = t->tm_min % 10; }
+  // when the minute changes every tube runs through its numbers, then they land left to right
+  static int shown = -1; static uint32_t scrambleMs = 0;
+  int key = v[0] * 1000 + v[1] * 100 + v[2] * 10 + v[3];
+  if (key != shown) { shown = key; scrambleMs = ms; }
+  const float X[4] = {16, 84, 172, 240};
+  for (int i = 0; i < 4; i++) {
+    int d = v[i];
+    if (ms - scrambleMs < 560 + i * 120u) { d = (int)(((ms / 70) * 7 + i * 3 + (ms / 70) % 5) % 10); themeBusy = true; }
+    uint32_t f = (ms / 160) * 2654435761u + i * 40503u;            // a slight flicker
+    nixieTube(X[i], 44, 64, 154, d, (f >> 28) == 0 ? 0.9f : 1.0f);
+  }
+  if ((ms / 1000) % 2 == 0) { disc(160, 104, 4, {0xFF, 0x8A, 0x2B}); disc(160, 140, 4, {0xFF, 0x8A, 0x2B}); }
 }
 
 // ---------------- Touch calibration ----------------
@@ -2012,7 +2443,7 @@ int speakWithFace(float volume, bool face) {
     if (block % 5 == 4) {                                           // about every 80 ms: move the mouth, look for a touch
       if (face) drawFace(FACE_TALK, level, millis());
       int x, y;
-      if (readTouch(x, y)) { result = 1; break; }
+      if (readTouch(x, y) || digitalRead(PIN_BTN) == LOW) { result = 1; break; }   // a touch or the button stops it
     }
   }
   silence(60);
@@ -2020,7 +2451,7 @@ int speakWithFace(float volume, bool face) {
   if (result == 1 && face) {                                        // still held after half a second: they want to ask again
     uint32_t t0 = millis();
     int x, y;
-    while (millis() - t0 < 500) { if (!readTouch(x, y)) return 1; delay(30); }
+    while (millis() - t0 < 500) { if (!readTouch(x, y) && digitalRead(PIN_BTN) != LOW) return 1; delay(30); }
     return 2;
   }
   return 0;
@@ -2055,7 +2486,7 @@ bool recordQuestion(uint32_t fixedMs) {
     drawFace(FACE_LISTEN, min(1.0f, peak / 4000.0f), millis());     // the eyes react to the voice
     if (fixedMs) { if (millis() - start >= fixedMs) break; continue; }
     int x, y;
-    quiet = readTouch(x, y) ? 0 : quiet + 1;
+    quiet = (readTouch(x, y) || digitalRead(PIN_BTN) == LOW) ? 0 : quiet + 1;   // screen or button still held
     if (quiet >= 2) break;                                          // finger lifted
   }
   return finishRecording();
@@ -2093,7 +2524,7 @@ int recordHandsFree() {
     float loudness = got ? sqrtf(sum / got) : 0;
     drawFace(FACE_LISTEN, min(1.0f, loudness / 400), millis());
     int x, y;
-    if (readTouch(x, y)) { result = -1; break; }
+    if (readTouch(x, y) || digitalRead(PIN_BTN) == LOW) { result = -1; break; }
     if (n == 0) continue;                                           // the amplifier switching off can click
     quietest = min(quietest, loudness); loudest = max(loudest, loudness);
     limit = max(18.0f, min(quietest, roomNoise * 2) * 2.5f + 4);
@@ -2296,6 +2727,9 @@ void sendShot() {
   Serial.flush();
 }
 
+bool fpsLog = false;
+uint32_t fpsN = 0, fpsDraw = 0, fpsPush = 0, fpsGapMax = 0, fpsMs = 0;
+
 void handleCommand(char* line) {
   char* arg = strchr(line, ' ');
   if (arg) *arg++ = 0;
@@ -2346,6 +2780,17 @@ void handleCommand(char* line) {
   else if (!strcmp(line, "rotate") && arg) { rotateMs = atol(arg) * 1000UL; lastRotateMs = millis(); Serial.println("ok"); }
 #endif
   else if (!strcmp(line, "diag")) { drawDiag(); Serial.println("ok"); }
+  else if (!strcmp(line, "pomo")) { pomoTap(millis()); Serial.println(pomoMode ? "pomodoro: focus" : "pomodoro: stopped"); }
+  else if (!strcmp(line, "fps")) { fpsLog = !fpsLog; Serial.printf("fps log %s\n", fpsLog ? "on" : "off"); }
+  else if (!strcmp(line, "btn")) {                                 // watch the top button for 20 s
+    Serial.printf("btn: IO%d=%d (1 = released)\n", PIN_BTN, digitalRead(PIN_BTN));
+    int last = digitalRead(PIN_BTN), changes = 0;
+    for (uint32_t t0 = millis(); millis() - t0 < 20000; delay(5)) {
+      int v = digitalRead(PIN_BTN);
+      if (v != last) { Serial.printf("btn: %s at %lu ms\n", v ? "released" : "PRESSED", millis() - t0); last = v; changes++; }
+    }
+    Serial.printf("btn: done, %d changes\n", changes);
+  }
   else Serial.println("?");
 }
 
@@ -2396,7 +2841,7 @@ void setup() {
   Serial.begin(115200);
 
   pinMode(PIN_AMP_EN, OUTPUT); digitalWrite(PIN_AMP_EN, HIGH);   // amp off
-  pinMode(PIN_BTN_GND, OUTPUT); digitalWrite(PIN_BTN_GND, LOW);
+  if (PIN_BTN_GND >= 0) { pinMode(PIN_BTN_GND, OUTPUT); digitalWrite(PIN_BTN_GND, LOW); }
   pinMode(PIN_BTN, INPUT_PULLUP);
   rgbLedWrite(PIN_RGB, 0, 0, 0);
 
@@ -2433,6 +2878,7 @@ void setup() {
   buildGlyphs(gMid, GLYPHS, 46, 4.5f, false, 1.1f);
   buildGlyphs(gSmall, GLYPHS, 36, 3.6f, false, 1.1f);
   buildGlyphs(gHuge, BLOCKY, 84, 9, true, 0.7f);
+  buildNixie();
 
   // touch and audio codec share one I2C bus
   pinMode(PIN_TP_RST, OUTPUT);
@@ -2488,12 +2934,15 @@ void loop() {
   bool golden = tOk && isGolden(t);
 
   // ---- top button: short press / long press ----
-  static bool btnPrev = false, longFired = false;
+  static bool btnPrev = false, longFired = false, btnWoke = false;
   static uint32_t btnDownMs = 0;
   bool btn = digitalRead(PIN_BTN) == LOW;
   bool shortPress = false, longPress = false;
-  if (btn && !btnPrev) { btnDownMs = ms; longFired = false; }
-  if (btn && !longFired && ms - btnDownMs > 1500) { longPress = true; longFired = true; }
+  if (btn && !btnPrev) {                                             // the press started: was the screen dimmed or asleep?
+    btnDownMs = ms; longFired = false;
+    btnWoke = dimActive || (screen == SCR_CLOCK && night && ms > boostUntilMs);
+  }
+  if (btn && !longFired && ms - btnDownMs > 600) { longPress = true; longFired = true; }
   if (!btn && btnPrev && !longFired && ms - btnDownMs > 30) shortPress = true;
   btnPrev = btn;
 
@@ -2546,12 +2995,12 @@ void loop() {
 
   switch (screen) {
     case SCR_CLOCK: {
-      if (shortPress) {
-        if (night && ms > boostUntilMs) boostUntilMs = ms + 10000;      // wake screen
-        else if (snoozeUntil) { snoozeUntil = 0; beep(900); }
-        else beep();
-      }
-      if (longPress) { alarmOn = !alarmOn; saveAlarm(); beep(alarmOn ? 1600 : 700); }
+      // top button: a short press on a dimmed or sleeping screen only wakes it, otherwise it
+      // cancels a snooze; holding it talks to Clocky (when Clocky is set up), even from standby
+      if (shortPress && btnWoke) { if (night) boostUntilMs = ms + 10000; }
+      else if (shortPress) { if (snoozeUntil) { snoozeUntil = 0; beep(900); } else beep(); }
+      else if (longPress && azReady()) { if (night) boostUntilMs = ms + 10000; beep(1700); runAssistant(nullptr, 0); break; }
+      else if (longPress && btnWoke) { if (night) boostUntilMs = ms + 10000; }
       // holding a finger on the clock asks the assistant; a short tap does the rest. Only a press
       // that started on the clock counts: lifting the finger after DONE elsewhere is not a new tap
       bool mine = pressScreen == SCR_CLOCK && !pressWoke;
@@ -2559,7 +3008,7 @@ void loop() {
       if (mine && touchUp && heldMs < 600) {
         if (night && ms > boostUntilMs) boostUntilMs = ms + 10000;
 #ifdef HAS_CHARACTER
-        else if (themeIdx != THEME_WORDS && themeIdx != THEME_WORLD &&   // these two have no character
+        else if ((themeIdx == 0 || themeIdx == THEME_PIXEL || themeIdx == THEME_BLOCK || themeIdx == THEME_SKY) &&   // the others have no character
                  hit(themeIdx == THEME_SKY ? B_CHAR_SKY : (themeIdx == THEME_PIXEL || themeIdx == THEME_BLOCK) ? B_CHAR_LOW : B_CHAR_MID, tx, ty)) {   // next character, then none
           charIdx = (charIdx + 1) % (CHAR_COUNT + 1);
           prefs.putUChar("char", charIdx);
@@ -2567,6 +3016,7 @@ void loop() {
           beep(1700);
         }
 #endif
+        else if (themeIdx == THEME_POMO && hit(B_POMO, tx, ty)) { pomoTap(ms); beep(1700); }
         else { openSet(t, tOk); beep(); }
       }
 #ifdef HAS_CHARACTER
@@ -2583,6 +3033,8 @@ void loop() {
         fetchWeather(t.tm_yday);
       }
       frameMs = ((night && ms > boostUntilMs) || themeIdx == THEME_WORLD) ? 1000 : 66;   // the map changes slowly
+      if (themeIdx == THEME_PIXEL && pixBusy && !(night && ms > boostUntilMs)) frameMs = 0;   // as smooth as the screen allows
+      if (themeIdx >= THEME_ODO && themeBusy && !(night && ms > boostUntilMs)) frameMs = 0;
       break;
     }
 
@@ -2626,8 +3078,8 @@ void loop() {
       }
       float p = (sinf(ms / 180.0f) + 1) * 0.5f;                         // LED pulse
       rgbLedWrite(PIN_RGB, 255 * p, 120 * p, 0);
-      if (shortPress || (tap && hit(B_SNOOZE, tx, ty))) stopRinging(true);
-      else if (longPress || tap) stopRinging(false);                    // STOP, or a tap anywhere else
+      if (tap && hit(B_SNOOZE, tx, ty)) stopRinging(true);
+      else if (shortPress || longPress || tap) stopRinging(false);      // the top button, STOP, or a tap anywhere else
       else if (ms - ringStartMs > RING_TIMEOUT_MIN * 60000UL) stopRinging(false);
       frameMs = 40;
       break;
@@ -2696,17 +3148,26 @@ void loop() {
     }
   }
 
+  pomoUpdate(ms);                                                   // the Pomodoro timer runs on every screen
+
   // ---- draw ----
   static uint32_t lastFrame = 0;
   static Screen lastScreen = SCR_RING;
   if (redraw || screen != lastScreen || ms - lastFrame >= frameMs) {
+    if (fpsLog) fpsGapMax = max(fpsGapMax, ms - lastFrame);
     lastFrame = ms; lastScreen = screen;
+    uint32_t drawUs = micros();
     if (screen == SCR_CLOCK) {
       if (night && ms > boostUntilMs) drawClockSleep(tOk ? &t : nullptr);
       else if (themeIdx == THEME_PIXEL) drawClockPixel(tOk ? &t : nullptr, ms);
       else if (themeIdx == THEME_WORDS) drawClockWords(tOk ? &t : nullptr, ms);
       else if (themeIdx == THEME_WORLD) drawClockWorld(tOk ? &t : nullptr, ms);
       else if (themeIdx == THEME_BLOCK) drawClockBlock(tOk ? &t : nullptr, golden, ms);
+      else if (themeIdx == THEME_ODO) drawClockOdometer(tOk ? &t : nullptr, ms);
+      else if (themeIdx == THEME_POMO) drawClockPomodoro(tOk ? &t : nullptr, ms);
+      else if (themeIdx == THEME_LAUNCH) drawClockLaunch(tOk ? &t : nullptr, ms);
+      else if (themeIdx == THEME_FLIP) drawClockFlip(tOk ? &t : nullptr, ms);
+      else if (themeIdx == THEME_NIXIE) drawClockNixie(tOk ? &t : nullptr, ms);
       else if (themeIdx != THEME_SKY) drawClockDark(tOk ? &t : nullptr, night, ms);
       else                  drawClock(tOk ? &t : nullptr, night, golden, ms);
     }
@@ -2717,7 +3178,16 @@ void loop() {
     else if (screen == SCR_ANSWER) drawAnswer();
     else if (screen == SCR_MORE) drawMore();
     else                         drawRing(tOk ? &t : nullptr, ms);
+    uint32_t pushUs = micros();
     fb.pushSprite(0, 0);
+    if (fpsLog) {                                                   // serial "fps": how long frames take
+      fpsDraw += pushUs - drawUs; fpsPush += micros() - pushUs; fpsN++;
+      if (ms - fpsMs >= 1000) {
+        Serial.printf("fps: %u frames, draw %u ms, push %u ms, longest gap %u ms, zoom %.2f phase %d\n", fpsN,
+                      fpsDraw / max((uint32_t)1, fpsN) / 1000, fpsPush / max((uint32_t)1, fpsN) / 1000, fpsGapMax, pj.zoom, pj.phase);
+        fpsN = fpsDraw = fpsPush = fpsGapMax = 0; fpsMs = ms;
+      }
+    }
   }
 
   delay(5);

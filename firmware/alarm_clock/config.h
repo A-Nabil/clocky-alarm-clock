@@ -36,8 +36,9 @@
 #define LCD_INVERT     true   // colours look like a photo negative? toggle this
 #define LCD_BGR        false  // red and blue swapped? toggle this
 
-// ---- Snooze button: 12x12 tactile switch between IO21 and IO14 ----
-// (both on the same 4-pin IO header, so the included cable is enough;
-//  IO14 is driven LOW and acts as ground)
-#define PIN_BTN        21
-#define PIN_BTN_GND    14
+// ---- Top button: tactile switch between RXD and GND on the UART header ----
+// (RXD is GPIO44; the serial monitor uses the USB port, so the UART pins are
+//  free. Set PIN_BTN_GND to a pin number to drive that pin LOW as the ground
+//  instead, e.g. 21 and 14 on the IO header)
+#define PIN_BTN        44
+#define PIN_BTN_GND    -1
