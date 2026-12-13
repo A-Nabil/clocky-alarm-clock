@@ -1,0 +1,148 @@
+# ESP32-S3 desk alarm clock (LCDWIKI ES3C28P)
+
+A desk alarm clock shaped like a ball (about 113 mm across) with a big round "bite"
+scooped out of the front. The bite is lined with a black bezel that holds the 2.8"
+touch screen, and the whole face looks up by 15°. A big snooze button sits on top and
+the speaker is behind a grille in the back. The ball splits into a front half and a
+back half. The wake-up jingle is an original design.
+
+## Screens
+
+Captured from the clock itself. The character slot shows the sun here; you add your own characters (see *Add your own characters*).
+
+| Midnight | Pixel jump | Block jump |
+|---|---|---|
+| ![](firmware/screenshots/clock_midnight.png) | ![](firmware/screenshots/clock_pixel_jump.png) | ![](firmware/screenshots/clock_block_jump.png) |
+| **Words** | **World** | **Night** |
+| ![](firmware/screenshots/clock_words.png) | ![](firmware/screenshots/clock_world.png) | ![](firmware/screenshots/night.png) |
+| **Alarm setup** | **Settings (MORE)** | **Alarm ringing** |
+| ![](firmware/screenshots/alarm_setup.png) | ![](firmware/screenshots/settings.png) | ![](firmware/screenshots/ring.png) |
+| **Clocky listening** | **Clocky talking** | **Clocky's answer** |
+| ![](firmware/screenshots/robot_listening.png) | ![](firmware/screenshots/robot_talking.png) | ![](firmware/screenshots/answer.png) |
+
+## What's in the kit
+
+| Folder | Contents |
+|---|---|
+| `enclosure/alarm_clock_enclosure.scad` | Parametric enclosure for OpenSCAD: body, black bezel, back lid, top button, fit test, collision check |
+| `enclosure/stl/` | Ready-made STL files, `all_parts.stl` with every part on one plate, Bambu Studio projects (`.3mf`) and preview images |
+| `enclosure/bezel_smooth_X2D.json` | Bambu Studio print settings for a smooth bezel |
+| `firmware/alarm_clock/` | Arduino sketch (`alarm_clock.ino`) + `config.h` |
+
+## Extra parts you need
+
+- 1 × 12×12 mm tactile switch (7.3 mm tall incl. actuator; any height works if you change `sw_h`)
+- 4 × M2.5 × 6 self-tapping screws (board → bezel)
+- 3 × M3 × 16 pan-head self-tapping screws (back half → front half; the head must fit through a 7 mm hole)
+- Hot glue (speaker into its cradle, switch into its pocket, bezel into the front half)
+
+## 1. Check the numbers, then print the fit test
+
+The board numbers in the `.scad` come from LCDWIKI's ES3C28P outline drawing, so most of them should already fit.
+These ones are estimates. Check them with calipers before you print the full body:
+
+- `mic_u` and `mic_v`: position of the mic port (or set `use_mic_hole = false`)
+- `usb_v`: height of the USB-C centre above the PCB's bottom edge
+- `plug_top_u` and `plug_bottom_u`: where the 1.25 mm sockets are along the long edges
+- `spk_w`, `spk_h` and `spk_t`: speaker size
+
+After changing anything, set `part = "check"` and render (F6). An empty result means nothing collides.
+
+Then print `fit_test.stl`. It's the back 6 mm of the bezel, so it only takes a few minutes.
+Lay the board on it and check that the glass drops into the pocket, the screen lines up with the window and the 4 screw holes line up.
+
+## 2. Print
+
+| Part | Orientation | Notes |
+|---|---|---|
+| `body` | As exported (seam face down) | Shell colour (orange in the preview). No supports. 0.2 mm layers, 3 walls |
+| `bezel` | As exported (flat back down) | **Black.** No supports |
+| `lid` | As exported (flat back face down) | Shell colour. No supports |
+| `button` | As exported (flat top on the bed) | One piece with three snap hooks. Print it in a contrasting colour, for example black like the bezel |
+
+PLA or PETG both work. If you use PETG, a textured PEI sheet gives the front a nice finish.
+
+## 3. Assemble
+
+1. Lay the **board** on the back of the **bezel**, glass down into the pocket, with **USB-C on the left and the MIC end on the right** as seen from the front. Screw it on with 4 × M2.5 screws. Don't overtighten.
+2. Slide the bezel and board into the front half from the back until the bezel sits in the bite, with the USB-C port lined up with its slot. Glue the bezel in a few spots.
+3. Glue the **tactile switch** into the pocket on the tower in the back half, actuator facing the top hole. Solder 2 wires to it, one to each side of the switch.
+4. Connect the switch to the **4-pin IO header** with the included 4-wire cable. Use the **IO21** wire and the **IO14** wire. The firmware drives IO14 LOW, so it acts as ground and you don't need a second cable.
+5. Plug the **speaker** into the SPEAKER connector, then glue it face-down into the cradle on the back half.
+6. Push the **button** into the top hole of the back half from the outside until its three hooks click in behind the shell. To take it out again, squeeze the hooks together from the inside.
+7. Push the two halves together (the ring on the back half locates them) and drive the 3 × M3 screws in through the holes in the back half. The tower holds the switch under the button stem.
+
+## 4. Firmware
+
+1. Install the Arduino IDE (or `arduino-cli`) and the **esp32 by Espressif** board package (version 3.x or newer).
+2. In Library Manager, install **LovyanGFX**.
+3. The timezone in `config.h` is already set to Stockholm. Wi-Fi is set up later from your phone (see *How to use it*), so nothing else needs editing.
+4. Choose these board settings: **ESP32S3 Dev Module**, *USB CDC On Boot: Enabled*, *PSRAM: OPI PSRAM*, *Flash Size: 16MB*. The `partitions.csv` in the sketch folder gives the app 14 MB, so many characters fit.
+5. Upload. If it won't upload, hold **BOOT**, tap **RESET**, then let go of BOOT.
+
+With `arduino-cli`, the same settings are `-b esp32:esp32:esp32s3:CDCOnBoot=cdc,PSRAM=opi,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB --build-property upload.maximum_size=14680064`.
+
+If the picture looks wrong, change a setting in `config.h`:
+
+- Picture is upside down: change `LCD_ROTATION` from 3 to 1.
+- Colours look like a photo negative: toggle `LCD_INVERT`.
+- Red and blue are swapped: toggle `LCD_BGR`.
+- Taps land in the wrong place: open the alarm setup, hold a finger on the red bar at the top for 6 seconds, then tap the four red dots. The result is saved.
+
+If the Serial Monitor shows "Audio NOT found", compare the codec start-up in `es8311Init()` with the audio demo in LCDWIKI's download pack for this board.
+
+## Clock themes
+
+Tap the clock, then **MORE**, to pick one of five themes:
+
+- **Midnight:** huge angular digits on black, the character in the middle and a red alarm bar.
+- **Pixel jump:** a retro look in the style of the [AnimatedPixelClock](https://github.com/Keralots/AnimatedPixelClock) project. Blocky dot-matrix digits, and when the time changes the character runs under each changed digit and jumps up to bump it.
+- **Words:** the time written out, the way a child learns to say it: "TEN / twenty-three / in the morning". Inspired by the time-in-words clockface of the [Clockwise](https://github.com/jnthas/clockwise) project.
+- **World:** a map of the world with the night side shaded and the sun where it is overhead, updated every minute. Your town (the weather place) is the red dot; Cairo, New York and Tokyo show their time underneath. The map is made from [Natural Earth](https://www.naturalearthdata.com) (public domain) by `firmware/tools/make_world_map.py`.
+- **Block jump:** the hours and minutes on two blocks above a grassy ground. When a number changes, your character runs under that block, jumps and bumps it. The layout follows the [Clockwise](https://github.com/jnthas/cw-cf-0x01) jumping clockface; the drawing is this clock's own, and the character is whichever one you have loaded.
+
+The night clock is always black and dim.
+
+## Add your own characters
+
+The clock can show pictures or animated GIFs of your choice: the chosen one stands on the clock screen and jumps on the ringing screen. Tap the character on the clock to switch to the next one; after the last one comes the sun and moon. The choice is saved. With more than one character they also take turns every 10 minutes (`CHAR_ROTATE_MIN` in `config.h`, 0 = never).
+
+1. Save one or more GIFs or PNGs in `firmware/character/`. A transparent background is kept. A solid background, such as black, is cut away, together with a dark floor or shadow.
+2. Run `python firmware/tools/make_character.py` (needs the Pillow package). It writes `firmware/alarm_clock/character.h`.
+3. Upload the firmware again.
+
+Animations longer than 48 frames are thinned out, and more if everything together would not fit in 11 MB. `firmware/tools/character_preview.png` shows what each one turned into. To remove all characters, delete `character.h` and upload again.
+
+## How to use it
+
+| Where | Action | What happens |
+|---|---|---|
+| Clock | Tap the screen | Open alarm setup. Hold an arrow to change the number quickly |
+| Alarm setup | Tap a weekday | Switch the alarm on or off for that day. Monday to Friday are on at the start |
+| Alarm setup | Tap CLOCK | Set the time of day and today's weekday by hand |
+| Alarm setup | Tap MORE | Theme, alarm sound (it plays once when you pick it), assistant voice volume, alarm volume, whether Clocky listens by itself after answering, and how soon the screen dims when nobody touches it (Never, 1, 2, 5, 10 or 30 minutes; the first tap on a dimmed clock only wakes it), each with left and right arrows |
+| Alarm setup | Tap WI-FI, then SET UP | The clock opens its own Wi-Fi network and shows its name and password. Join it with your phone, open the page it shows, pick your home Wi-Fi and type its password |
+| Alarm setup | Tap WI-FI, then SETTINGS PAGE | The clock shows a web address and a PIN. Open the address on a phone or PC on the same Wi-Fi to set the voice assistant's Azure details, and the few things that need a keyboard: the assistant's name and voices, the wake-up words and the weather place |
+| Clock | Hold a finger on the screen, ask a question, let go | A robot face listens, thinks and speaks the answer. A tap stops it talking; holding the screen stops it and listens to a new question. Needs Wi-Fi and the Azure details on the settings page |
+| Clock | Hold the top button for 1.5 s | Turn the alarm on or off |
+| Clock (at night) | Tap or press | Brighten the screen for 10 s |
+| Ringing | Press the top button or tap SNOOZE | Snooze for 5 min |
+| Ringing | Hold the top button, tap STOP, or tap anywhere else on the screen | Stop the alarm |
+
+- The alarm starts quiet and gets louder over 30 seconds. The RGB LED pulses while it rings.
+- The alarm sound is chosen on the clock (tap it, then MORE): four tunes (Sunrise, Bells, Bounce, Gentle), or the assistant's voice saying your wake-up words every 15 seconds with the Sunrise tune in between. The voice needs Wi-Fi.
+- A Saturday or Sunday you switch on rings once, then switches itself off again, so weekends stay quiet unless you ask.
+- The chip at the bottom of the clock shows the day and time of the next alarm.
+- Your alarm time and days are saved to flash, so they survive a power cut.
+- With Wi-Fi, the clock fetches today's weather once a day from open-meteo.com: an icon and the low / high temperature in the top-left corner, and a "what to wear" line on the ringing screen. Set your town on the settings page.
+- After a start, a welcome screen shows while the clock joins Wi-Fi and fetches the time (a few seconds, 25 at most). A tap skips it.
+- Clocky remembers the last six turns for five minutes, so it can play talking games: ask it for a riddle, a guessing game or a quiz, then just answer: after Clocky has spoken it listens by itself for up to 7 seconds (a tap cancels). Say goodbye or good night and Clocky says bye and goes back to the clock. Switch the listening off under MORE > Listen, and then you hold the screen for every answer.
+- The board has no clock battery. With Wi-Fi set up, the clock fetches the time and date at every start; without it you set them by hand after every restart.
+- From 22:00 to 07:00 the screen dims and shows only the time and the alarm time on black. A tap brings the full clock back for 10 seconds.
+
+## Ideas for later
+
+- Read the battery voltage on IO9 and add a 1000 mAh LiPo on the BAT connector for backup power.
+- Play your own WAV files from the microSD card.
+- Snooze by clapping, using the onboard mic.
+- Add a sunrise colour ramp on the LED.

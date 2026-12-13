@@ -1,0 +1,15 @@
+# Characters are added by each builder: put your own GIFs or PNGs in
+# firmware/character/ and run firmware/tools/make_character.py
+firmware/character/*
+!firmware/character/README.md
+firmware/alarm_clock/character.h
+firmware/tools/character_preview.png
+
+# screenshots that show downloaded characters
+firmware/screenshots/s5_character.png
+firmware/screenshots/s6_character_ring.png
+firmware/screenshots/s7_dark_clock.png
+firmware/screenshots/s9_welcome.png
+firmware/screenshots/s12_themes.png
+firmware/screenshots/s14_pixel_jump.png
+firmware/screenshots/s17_block_jump.png

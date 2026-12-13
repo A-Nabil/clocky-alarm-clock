@@ -1,0 +1,30 @@
+{
+    "type": "process",
+    "name": "Bezel smooth - 0.20mm Standard @BBL X2D",
+    "print_settings_id": "Bezel smooth - 0.20mm Standard @BBL X2D",
+    "inherits": "0.20mm Standard @BBL X2D",
+    "from": "User",
+    "is_custom_defined": "0",
+    "version": "02.09.00.89",
+    "wall_loops": "3",
+    "wall_sequence": "inner-outer-inner wall",
+    "outer_wall_line_width": "0.6",
+    "outer_wall_speed": [
+        "75",
+        "75",
+        "75",
+        "50",
+        "50",
+        "50"
+    ],
+    "seam_position": "aligned",
+    "seam_slope_type": "all",
+    "seam_slope_start_height": "0",
+    "seam_slope_gap": "10%",
+    "seam_slope_min_length": "20",
+    "seam_slope_steps": "10",
+    "seam_slope_entire_loop": "0",
+    "seam_slope_inner_walls": "0",
+    "seam_slope_conditional": "1",
+    "scarf_angle_threshold": "155"
+}
