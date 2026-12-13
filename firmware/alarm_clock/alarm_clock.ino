@@ -384,7 +384,7 @@ static const Prim K9[] = {P2(4, 64, 28, 64, 40, 52), P2(40, 52, 40, 10, 30, 0), 
                           P2(0, 10, 0, 26, 10, 36), LN(10, 36, 40, 36)};
 static const GlyphDef BLOCKY[10] = {{K0, 8}, {K1, 2}, {K2, 6}, {K3, 9}, {K4, 3}, {K5, 7}, {K6, 9}, {K7, 2}, {K8, 15}, {K9, 9}};
 
-GlyphSet gBig, gMid, gSmall, gHuge;
+GlyphSet gBig, gMid, gSmall, gHuge, gOdo;
 
 void* allocBig(size_t n) {
   void* p = psramFound() ? ps_malloc(n) : nullptr;
@@ -392,11 +392,12 @@ void* allocBig(size_t n) {
 }
 
 // height = full height of a digit in pixels, r = half the stroke thickness,
-// oct = eight-sided pen (angular look), gapK = space between digits, in r
-void buildGlyphs(GlyphSet& g, const GlyphDef* defs, float height, float r, bool oct, float gapK) {
-  float s = (height - 2 * r) / 64.0f, o = r + 1;
+// oct = eight-sided pen (angular look), gapK = space between digits, in r,
+// widthK < 1 makes narrower, taller-looking digits
+void buildGlyphs(GlyphSet& g, const GlyphDef* defs, float height, float r, bool oct, float gapK, float widthK = 1) {
+  float s = (height - 2 * r) / 64.0f, o = r + 1, sx = s * widthK;
   g.r = r; g.gap = r * gapK; g.oct = oct;
-  g.w = (int)ceilf(40 * s + 2 * r) + 2;
+  g.w = (int)ceilf(40 * sx + 2 * r) + 2;
   g.h = (int)ceilf(64 * s + 2 * r) + 2;
   static float seg[96][4];
   for (int d = 0; d < 10; d++) {
@@ -404,13 +405,13 @@ void buildGlyphs(GlyphSet& g, const GlyphDef* defs, float height, float r, bool 
     for (int i = 0; i < defs[d].n; i++) {
       const Prim& p = defs[d].p[i];
       if (!p.arc) {
-        seg[n][0] = p.a * s + o; seg[n][1] = p.b * s + o; seg[n][2] = p.c * s + o; seg[n][3] = p.d * s + o; n++;
+        seg[n][0] = p.a * sx + o; seg[n][1] = p.b * s + o; seg[n][2] = p.c * sx + o; seg[n][3] = p.d * s + o; n++;
       } else {
         int steps = max(2, (int)ceilf(fabsf(p.f - p.e) / 12));
         for (int k = 0; k < steps; k++) {
           float a0 = (p.e + (p.f - p.e) * k / steps) * DEG_TO_RAD, a1 = (p.e + (p.f - p.e) * (k + 1) / steps) * DEG_TO_RAD;
-          seg[n][0] = (p.a + cosf(a0) * p.c) * s + o; seg[n][1] = (p.b + sinf(a0) * p.d) * s + o;
-          seg[n][2] = (p.a + cosf(a1) * p.c) * s + o; seg[n][3] = (p.b + sinf(a1) * p.d) * s + o; n++;
+          seg[n][0] = (p.a + cosf(a0) * p.c) * sx + o; seg[n][1] = (p.b + sinf(a0) * p.d) * s + o;
+          seg[n][2] = (p.a + cosf(a1) * p.c) * sx + o; seg[n][3] = (p.b + sinf(a1) * p.d) * s + o; n++;
         }
       }
     }
@@ -1557,10 +1558,11 @@ void odoDrum(float x, float y, float w, float h, DigitAnim& an, int d, uint32_t 
     float v = (r - h / 2) / (h / 2);
     fb.fillRect((int)x, (int)y + r, (int)w, 1, c888(mix(edge, mid, 1 - v * v)));
   }
-  float u = digitAnim(an, d, ms, 600), e = u * u * (3 - 2 * u), pitch = h * 0.74f, cy = y + h / 2;
+  float u = digitAnim(an, d, ms, 600), e = u * u * (3 - 2 * u), pitch = h, cy = y + h / 2;
   RGB ink = hot ? WHITE : RGB{0xF4, 0xF4, 0xF5};
-  int prev = u < 1 ? an.prev : (d + 9) % 10, from[4] = {(prev + 9) % 10, prev, d, (d + 1) % 10};   // the drum turns upwards
-  for (int k = 0; k < 4; k++) glyphClip(gMid, from[k], x + w / 2, cy + (k - 1 - e) * pitch, ink, (int)y, (int)(y + h));
+  // the drum turns upwards; numbers are a whole drum apart, so only the one showing is seen
+  if (u < 1) glyphClip(gOdo, an.prev, x + w / 2, cy - e * pitch, ink, (int)y, (int)(y + h));
+  glyphClip(gOdo, d, x + w / 2, cy + (1 - e) * pitch, ink, (int)y, (int)(y + h));
   for (int r = 0; r < (int)h; r++) {                                // shade the top and bottom of the drum
     float v = fabsf((r - h / 2) / (h / 2));
     int a = (int)(v * v * v * 235);
@@ -1578,16 +1580,16 @@ void drawClockOdometer(const tm* t, uint32_t ms) {
   int v[6] = {0, 0, 0, 0, 0, 0};
   if (t) { v[0] = t->tm_hour / 10; v[1] = t->tm_hour % 10; v[2] = t->tm_min / 10; v[3] = t->tm_min % 10; v[4] = t->tm_sec / 10; v[5] = t->tm_sec % 10; }
   static DigitAnim an[6];
-  const float W = 40, H = 84, Y = 82;
-  const float X[6] = {16, 60, 118, 162, 220, 264};
-  rrect(7, Y - 9, 306, H + 18, 8, {0x1C, 0x1C, 0x1F});              // the housing, with a thin light rim
-  rrect(8, Y - 8, 304, H + 16, 7, {0x05, 0x05, 0x05});
+  const float W = 44, H = 158, Y = 44;                              // tall drums, the case nearly fills the screen
+  const float X[6] = {10, 57, 115, 162, 220, 267};
+  rrect(1, Y - 9, 318, H + 18, 8, {0x1C, 0x1C, 0x1F});              // the housing, with a thin light rim
+  rrect(2, Y - 8, 316, H + 16, 7, {0x05, 0x05, 0x05});
   for (int i = 0; i < 6; i++) odoDrum(X[i], Y, W, H, an[i], v[i], ms, i == 5);
   for (int k = 0; k < 2; k++) {                                     // separators between the pairs
-    float sx = k ? 211 : 109;
+    float sx = k ? 213.5f : 108.5f;
     disc(sx, Y + H * 0.36f, 3, soft); disc(sx, Y + H * 0.64f, 3, soft);
   }
-  label("HRS", 58, Y + H + 26, soft); label("MIN", 160, Y + H + 26, soft); label("SEC", 262, Y + H + 26, soft);
+  label("HRS", 55, Y + H + 21, soft); label("MIN", 160, Y + H + 21, soft); label("SEC", 265, Y + H + 21, soft);
 }
 
 // ---- Pomodoro: 25 minutes of focus, then a break; tap the button to start or stop ----
@@ -2879,6 +2881,7 @@ void setup() {
   buildGlyphs(gSmall, GLYPHS, 36, 3.6f, false, 1.1f);
   buildGlyphs(gHuge, BLOCKY, 84, 9, true, 0.7f);
   buildNixie();
+  buildGlyphs(gOdo, GLYPHS, 96, 5.5f, false, 1.1f, 0.5f);       // the odometer's tall, narrow digits
 
   // touch and audio codec share one I2C bus
   pinMode(PIN_TP_RST, OUTPUT);
