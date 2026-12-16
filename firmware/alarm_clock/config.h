@@ -24,10 +24,16 @@
 #define RING_TIMEOUT_MIN   10     // stop by itself after this long
 #define NIGHT_START_HOUR   22     // dim screen from...
 #define NIGHT_END_HOUR     7      // ...until
-#define BRIGHT_DAY         200    // 0-255
+#define BRIGHT_DAY         150    // 0-255; lower saves the most power
 #define BRIGHT_NIGHT       12
 #define BRIGHT_DIM         30     // when nobody has touched the clock for a while (MORE > Dim after)
+#define BRIGHT_SAVE        90     // daytime brightness with MORE > Power saver on
 #define VOLUME_MAX         1.0f   // 0.0-1.0: starting volume of the voice and the alarm; change both on the settings page
+
+// ---- Music ----
+// The radio station for "Radio" on the MUSIC tab (an MP3 stream; change it on the settings page).
+// SomaFM Drone Zone: calm ambient music, free, no ads.
+#define RADIO_URL "http://ice1.somafm.com/dronezone-128-mp3"
 
 #define CHAR_ROTATE_MIN 10    // with several characters: switch to the next one every this many minutes, 0 = never
 

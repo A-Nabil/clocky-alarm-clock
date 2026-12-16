@@ -71,6 +71,8 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 #include <ESP_I2S.h>             // after LovyanGFX: both define i2s_port_t
+#include <MP3DecoderHelix.h>     // libhelix: decodes the radio
+using namespace libhelix;
 #include "config.h"
 #if __has_include("character.h")
 #include "character.h"           // optional pictures, made by tools/make_character.py
@@ -140,7 +142,7 @@ Preferences prefs;
 // position, with its two axes swapped when `swap` is set
 struct TouchCal { bool swap; float ax, bx, ay, by; };
 class BufStream;                 // collects a web reply in memory, defined with the voice assistant
-enum Screen { SCR_CLOCK, SCR_SET, SCR_RING, SCR_CAL, SCR_WIFI, SCR_SPLASH, SCR_ANSWER, SCR_MORE };
+enum Screen { SCR_CLOCK, SCR_SET, SCR_RING, SCR_CAL, SCR_WIFI, SCR_SPLASH, SCR_ANSWER, SCR_MORE, SCR_MUSIC };
 Screen screen = SCR_CLOCK;
 
 int  alarmH = 7, alarmM = 0;
@@ -273,12 +275,26 @@ void rrect(float x, float y, float w, float h, float r, RGB c, int alpha = 255) 
   r = min(r, min(hx, hy));
   int x0 = max(0, (int)floorf(x - 1)), x1 = min(SW - 1, (int)ceilf(x + w));
   int y0 = max(0, (int)floorf(y - 1)), y1 = min(SH - 1, (int)ceilf(y + h));
-  for (int py = y0; py <= y1; py++)
+  uint16_t solid = pack(c);
+  for (int py = y0; py <= y1; py++) {
+    float qy = fabsf(py - cy) - (hy - r);
+    int a = x1 + 1, b = x1;                                         // pixels a..b of this row are fully inside
+    if (qy <= r - 0.5f) {
+      float half = (hx - r) + (qy > 0 ? sqrtf((r - 0.5f) * (r - 0.5f) - qy * qy) : r - 0.5f);
+      a = max(x0, (int)ceilf(cx - half)); b = min(x1, (int)floorf(cx + half));
+    }
     for (int qx0 = x0; qx0 <= x1; qx0++) {
-      float qx = fabsf(qx0 - cx) - (hx - r), qy = fabsf(py - cy) - (hy - r);
+      if (qx0 == a && a <= b) {
+        if (alpha >= 255) { uint16_t* q = &FB[py * SW + a]; for (int i = a; i <= b; i++) *q++ = solid; }
+        else for (int i = a; i <= b; i++) px(i, py, c, alpha);
+        qx0 = b;
+        continue;
+      }
+      float qx = fabsf(qx0 - cx) - (hx - r);
       float d = (qx > 0 && qy > 0) ? sqrtf(qx * qx + qy * qy) - r : max(qx, qy) - r;
       cover(qx0, py, c, alpha, 0.5f - d);
     }
+  }
 }
 
 // thick line with round ends, r = half thickness
@@ -385,6 +401,9 @@ static const Prim K9[] = {P2(4, 64, 28, 64, 40, 52), P2(40, 52, 40, 10, 30, 0), 
 static const GlyphDef BLOCKY[10] = {{K0, 8}, {K1, 2}, {K2, 6}, {K3, 9}, {K4, 3}, {K5, 7}, {K6, 9}, {K7, 2}, {K8, 15}, {K9, 9}};
 
 GlyphSet gBig, gMid, gSmall, gHuge, gOdo;
+
+// 80 MHz while the clock just sits there, 240 MHz when there is work; Wi-Fi keeps working at both
+void cpuSpeed(uint32_t mhz) { if (getCpuFrequencyMhz() != mhz) setCpuFrequencyMhz(mhz); }
 
 void* allocBig(size_t n) {
   void* p = psramFound() ? ps_malloc(n) : nullptr;
@@ -578,6 +597,9 @@ const int TUNE_COUNT = sizeof(TUNES) / sizeof(TUNES[0]);
 const int SOUND_VOICE = TUNE_COUNT;        // alarm sound choice after the tunes: Clocky speaks, with Sunrise in between
 volatile int alarmSound = 0;
 volatile bool ringMute = false;            // the tune pauses while Clocky speaks
+volatile int musicKind = -1;               // the music playing (MUSIC_...), -1 = none
+volatile bool musicPause = false;          // Clocky is listening or talking: the music waits
+bool musicAmp = false;                     // the amplifier is on for the music
 
 void audioTask(void*) {
   for (;;) {
@@ -595,7 +617,7 @@ void audioTask(void*) {
       digitalWrite(PIN_AMP_EN, LOW);
       playTone(f, 60, 0.35f * volAlarm);
       silence(40);
-      if (!ringing) digitalWrite(PIN_AMP_EN, HIGH);
+      if (!ringing && musicKind < 0) digitalWrite(PIN_AMP_EN, HIGH);
     } else if (ringing) {
       digitalWrite(PIN_AMP_EN, LOW);
       const int sixteenth = 110;                        // ms
@@ -608,7 +630,11 @@ void audioTask(void*) {
       while (ringing && ringMute) vTaskDelay(pdMS_TO_TICKS(20));
       if (ringing) silence(500);
       else { silence(40); digitalWrite(PIN_AMP_EN, HIGH); }
+    } else if (musicKind >= 0 && !musicPause) {
+      if (!musicAmp) { digitalWrite(PIN_AMP_EN, LOW); musicAmp = true; }
+      musicBlock();
     } else {
+      if (musicAmp) { silence(40); digitalWrite(PIN_AMP_EN, HIGH); musicAmp = false; }
       vTaskDelay(pdMS_TO_TICKS(15));
     }
   }
@@ -776,7 +802,304 @@ float jsonNum(const String& body, int from, const char* key) {
   return i < 0 ? NAN : body.substring(i + k.length()).toFloat();
 }
 
+// ---------------- Power saver ----------------
+// One switch on the clock (MORE > Power: Saver). On: a dimmer screen, the screen off at
+// night until it is touched, and Wi-Fi switched on only while something needs it.
+bool powerSave = false;
+volatile uint32_t netUseMs = 0;                                    // the last time something used the network
+volatile int netBusy = 0;                                          // network calls going on right now
+extern String wifiSsid;
+
+bool netUp() { return WiFi.status() == WL_CONNECTED; }
+
+// starts connecting if Wi-Fi is off; does not wait
+void netWake() {
+  netUseMs = millis();
+  if (powerSave && !netUp() && wifiSsid.length() && WiFi.getMode() == WIFI_OFF) wifiConnect();
+}
+
+// waits up to `timeout` ms for Wi-Fi; true when connected
+bool netWait(uint32_t timeout = 10000) {
+  netWake();
+  for (uint32_t t0 = millis(); !netUp() && millis() - t0 < timeout;) delay(50);
+  netUseMs = millis();
+  return netUp();
+}
+
+// put at the top of anything that talks to the network: keeps Wi-Fi on until it is done
+struct NetUse {
+  NetUse() { netBusy++; netWait(); }
+  ~NetUse() { netBusy--; netUseMs = millis(); }
+};
+
+// ---------------- Music: radio, lullabies and soothing sounds, with a sleep timer ----------------
+// Started from the MUSIC tab or by asking Clocky ("play rain sounds for 20 minutes"). The
+// radio streams MP3 (decoded by libhelix); the other sounds are made here, so they work
+// without Wi-Fi. The last minute fades out. The lullabies are traditional melodies.
+enum { MUSIC_OFF = -1, MUSIC_RADIO, MUSIC_LULLABY, MUSIC_RAIN, MUSIC_OCEAN, MUSIC_NOISE, MUSIC_KINDS };
+static const char* const MUSIC_NAMES[MUSIC_KINDS] = {"Radio", "Lullaby", "Rain", "Ocean", "Noise"};
+static const char* const MUSIC_WORDS[MUSIC_KINDS] = {"radio", "lullaby", "rain", "ocean", "noise"};   // what Clocky asks for
+volatile uint32_t musicEndMs = 0;
+volatile int pendingMusic = MUSIC_OFF, pendingMinutes = 30;        // asked for in Clocky's reply: starts after it speaks
+String radioUrl = RADIO_URL;
+const uint32_t MUSIC_FADE_MS = 60000;
+
+void musicStart(int kind, int minutes) {
+  musicEndMs = millis() + constrain(minutes, 1, 180) * 60000UL;
+  musicKind = constrain(kind, 0, MUSIC_KINDS - 1);
+}
+void musicStop() { musicKind = MUSIC_OFF; }
+int musicMinutesLeft() { return musicKind < 0 ? 0 : (int)((musicEndMs - millis() + 59999) / 60000); }
+
+// ---- the radio: a task reads the stream and decodes it into a ring buffer, 16 kHz mono ----
+const int RADIO_BUF = SR * 3;                                      // 3 s of sound
+int16_t* radioBuf = nullptr;
+volatile uint32_t radioHead = 0, radioTail = 0;                    // written by the radio task, read by the audio task
+volatile bool radioTaskOn = false;
+float rsAcc = 0, rsPhase = 0; int rsN = 0;
+
+// decoded MP3 frames: mixed to mono and averaged down to 16 kHz
+void radioPcm(MP3FrameInfo& info, short* pcm, size_t len, void*) {
+  int ch = max(1, info.nChans);
+  float step = info.samprate / (float)SR;                          // input samples per output sample
+  for (size_t i = 0; i + ch <= len; i += ch) {
+    rsAcc += ch == 2 ? (pcm[i] + pcm[i + 1]) * 0.5f : pcm[i];
+    rsN++;
+    if ((rsPhase += 1) < step) continue;
+    rsPhase -= step;
+    while (radioHead - radioTail >= RADIO_BUF && musicKind == MUSIC_RADIO) vTaskDelay(pdMS_TO_TICKS(5));   // full: wait
+    radioBuf[radioHead % RADIO_BUF] = (int16_t)(rsAcc / rsN);
+    radioHead++;
+    rsAcc = 0; rsN = 0;
+  }
+}
+
+void radioTask(void*) {
+  static uint8_t chunk[1024];
+  MP3DecoderHelix* mp3 = new MP3DecoderHelix(radioPcm);
+  int fails = 0;
+  while (musicKind == MUSIC_RADIO) {
+    bool ok = false;
+    {
+      NetUse use;                                                   // keeps Wi-Fi on while it plays
+      if (netUp()) {
+        NetworkClient plain;
+        NetworkClientSecure tls;
+        tls.useBuiltinCACertBundle();
+        HTTPClient http;
+        http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+        http.setConnectTimeout(5000); http.setTimeout(8000);
+        if (radioUrl.startsWith("https") ? http.begin(tls, radioUrl) : http.begin(plain, radioUrl)) {
+          http.setUserAgent("alarm-clock");
+          int code = http.GET();
+          if (code == 200) {
+            ok = true; fails = 0;
+            mp3->begin();
+            NetworkClient* s = http.getStreamPtr();
+            Serial.println("radio: playing");
+            for (uint32_t last = millis(); musicKind == MUSIC_RADIO && http.connected() && millis() - last < 8000;) {
+              int n = s->available();
+              if (n <= 0) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+              n = s->read(chunk, min(n, (int)sizeof(chunk)));
+              if (n > 0) { mp3->write(chunk, n); last = millis(); netUseMs = last; }
+            }
+            mp3->end();
+          } else Serial.printf("radio: HTTP %d\n", code);
+          http.end();
+        }
+      }
+    }
+    if (!ok && ++fails >= 2 && musicKind == MUSIC_RADIO) {         // no Wi-Fi or no station: the ocean instead
+      Serial.println("radio: no stream, playing the ocean instead");
+      musicKind = MUSIC_OCEAN;
+    }
+    if (musicKind == MUSIC_RADIO) vTaskDelay(pdMS_TO_TICKS(2000));  // dropped: try again
+  }
+  delete mp3;
+  radioTaskOn = false;
+  vTaskDelete(nullptr);
+}
+
+// ---- the sounds made here ----
+static uint32_t rng = 22222;
+static inline float white() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return (int32_t)rng / 2147483648.0f; }
+
+float pinkB0 = 0, pinkB1 = 0, pinkB2 = 0;
+static inline float pink() {                                       // Paul Kellet's economy pink noise
+  float w = white();
+  pinkB0 = 0.99765f * pinkB0 + w * 0.0990460f;
+  pinkB1 = 0.96300f * pinkB1 + w * 0.2965164f;
+  pinkB2 = 0.57000f * pinkB2 + w * 1.0526913f;
+  return (pinkB0 + pinkB1 + pinkB2 + w * 0.1848f) * 0.2f;
+}
+
+float noiseLp = 0;
+float noiseSample() { noiseLp += 0.3f * (pink() - noiseLp); return noiseLp * 1.4f; }   // soft, a little dark
+
+float rainLp = 0, rainHiss = 0, dropEnv = 0, dropHp = 0, rainSwell = 0;
+uint32_t rainT = 0;
+float rainSample() {
+  float p = pink();
+  rainLp += 0.02f * (p - rainLp);
+  float hiss = p - rainLp;                                           // the steady patter
+  if ((rng & 0xFFFF) < 52) dropEnv = 0.25f + 0.5f * fabsf(white()); // about 13 drops a second
+  dropEnv *= 0.9965f;
+  float d = white() * dropEnv;
+  dropHp += 0.5f * (d - dropHp);
+  float drop = d - dropHp;
+  rainSwell = 0.75f + 0.25f * sinf(++rainT / (SR * 7.0f) * 2 * PI);  // it rains a little harder now and then
+  return (hiss * 0.9f + drop * 0.55f) * rainSwell;
+}
+
+float oceanY = 0, oceanBrown = 0, wavePhase = 0, wavePeriod = 9;
+float oceanSample() {
+  oceanBrown = constrain(oceanBrown * 0.996f + white() * 0.06f, -1.0f, 1.0f);
+  wavePhase += 1.0f / (SR * wavePeriod);
+  if (wavePhase >= 1) { wavePhase -= 1; wavePeriod = 7 + 4 * fabsf(white()); }   // every wave a little different
+  float s = sinf(wavePhase * PI), crest = s * s * sqrtf(s);
+  oceanY += (0.015f + 0.12f * crest) * (oceanBrown + pink() * 0.5f - oceanY);   // brighter as the wave breaks
+  return oceanY * (0.2f + 0.8f * crest) * 2.2f;
+}
+
+// music box: a few notes ringing at once, each a soft bell that dies away
+struct MBNote { int8_t midi; float beats; };
+const MBNote LULLABY_BRAHMS[] = {                                  // Brahms' Lullaby (1868)
+  {64,.5},{64,.5},{67,2},{64,.5},{64,.5},{67,2},{64,.5},{67,.5},{72,1},{71,1.5},{69,.5},{69,1},{67,1},
+  {62,.5},{64,.5},{65,1},{62,1},{62,.5},{64,.5},{65,2},{62,.5},{65,.5},{71,.5},{69,.5},{67,1},{71,1},{72,2},
+  {60,.5},{60,.5},{72,2},{69,.5},{65,.5},{67,2},{64,.5},{60,.5},{65,1},{67,1},{69,1},{67,2},
+  {60,.5},{60,.5},{72,2},{69,.5},{65,.5},{67,2},{64,.5},{60,.5},{65,1},{64,1},{62,1},{60,3},{0,2}};
+const MBNote LULLABY_TWINKLE[] = {                                 // Twinkle, Twinkle, Little Star (traditional)
+  {60,1},{60,1},{67,1},{67,1},{69,1},{69,1},{67,2},{65,1},{65,1},{64,1},{64,1},{62,1},{62,1},{60,2},
+  {67,1},{67,1},{65,1},{65,1},{64,1},{64,1},{62,2},{67,1},{67,1},{65,1},{65,1},{64,1},{64,1},{62,2},
+  {60,1},{60,1},{67,1},{67,1},{69,1},{69,1},{67,2},{65,1},{65,1},{64,1},{64,1},{62,1},{62,1},{60,2},{0,2}};
+struct MBVoice { float phase, inc, amp; };
+MBVoice mbVoice[4];
+int mbSong = 0, mbIdx = 0, mbVoiceNext = 0;
+uint32_t mbNextAt = 0, mbT = 0;
+float sineTab[256];
+
+void mbPlay(int midi) {
+  if (midi <= 0) return;
+  MBVoice& v = mbVoice[mbVoiceNext++ % 4];
+  v.phase = 0; v.inc = 440.0f * powf(2, (midi + 12 - 69) / 12.0f) / SR * 256; v.amp = 0.5f;   // an octave up: a music box
+}
+
+float lullabySample() {
+  if (!sineTab[64]) for (int i = 0; i < 256; i++) sineTab[i] = sinf(i * 2 * PI / 256);
+  const float beat = SR * 0.75f;                                    // 80 beats a minute
+  if (mbT++ >= mbNextAt) {
+    // two songs, each followed by a quiet spell of slow notes from the pentatonic scale
+    static const int8_t PENTA[] = {60, 62, 64, 67, 69, 72, 74, 76};
+    if (mbSong == 1 || mbSong == 3) {
+      mbPlay(PENTA[(rng >> 8) % 8]);
+      mbNextAt = mbT + (uint32_t)(beat * (1.5f + fabsf(white())));
+      if (++mbIdx >= 16) { mbIdx = 0; mbSong = (mbSong + 1) % 4; }
+    } else {
+      const MBNote* song = mbSong == 0 ? LULLABY_BRAHMS : LULLABY_TWINKLE;
+      int count = mbSong == 0 ? sizeof(LULLABY_BRAHMS) / sizeof(MBNote) : sizeof(LULLABY_TWINKLE) / sizeof(MBNote);
+      mbPlay(song[mbIdx].midi);
+      mbNextAt = mbT + (uint32_t)(beat * song[mbIdx].beats * 1.15f);
+      if (++mbIdx >= count) { mbIdx = 0; mbSong = (mbSong + 1) % 4; }
+    }
+  }
+  float out = 0;
+  for (MBVoice& v : mbVoice) {
+    if (v.amp < 0.0005f) continue;
+    int k = (int)v.phase;
+    out += v.amp * (sineTab[k & 255] + 0.3f * sineTab[(k * 2) & 255] + 0.08f * sineTab[(k * 3) & 255]);
+    v.phase += v.inc; if (v.phase >= 256 * 64) v.phase -= 256 * 64;
+    v.amp *= 0.99991f;                                              // dies away over about a second
+  }
+  return out * 0.7f;
+}
+
+// one block of the chosen sound, at the voice volume; called by the audio task
+void musicBlock() {
+  uint32_t now = millis();
+  int kind = musicKind;
+  if (kind < 0) return;
+  if ((int32_t)(musicEndMs - now) <= 0) { musicKind = MUSIC_OFF; return; }
+  float fade = min(1.0f, (musicEndMs - now) / (float)MUSIC_FADE_MS), vol = volVoice * fade;
+  for (int i = 0; i < 256; i++) {
+    float v;
+    if (kind == MUSIC_RADIO) {
+      if (radioTail < radioHead) v = radioBuf[radioTail++ % RADIO_BUF] * 0.8f;
+      else v = 0;                                                    // still filling
+    } else {
+      v = kind == MUSIC_LULLABY ? lullabySample() : kind == MUSIC_RAIN ? rainSample() : kind == MUSIC_OCEAN ? oceanSample() : noiseSample();
+      v *= 9000;
+    }
+    int16_t s = (int16_t)constrain(v * vol, -32000.0f, 32000.0f);
+    abuf[i * 2] = s; abuf[i * 2 + 1] = s;
+  }
+  i2s.write((uint8_t*)abuf, 256 * 4);
+}
+
+// the loop starts the radio's task when the radio is chosen
+void musicService() {
+  if (musicKind == MUSIC_RADIO && !radioTaskOn) {
+    if (!radioBuf) radioBuf = (int16_t*)allocBig(RADIO_BUF * 2);
+    if (!radioBuf) { musicKind = MUSIC_OCEAN; return; }
+    radioHead = radioTail = 0; rsAcc = 0; rsN = 0; rsPhase = 0;
+    radioTaskOn = true;
+    xTaskCreatePinnedToCore(radioTask, "radio", 12288, nullptr, 1, nullptr, 0);
+  }
+}
+
+// Clocky's reply can start or stop the music: [PLAY rain 20] or [STOP MUSIC]
+void musicFromReply(String& text) {
+  int i = text.indexOf("[STOP MUSIC]");
+  if (i >= 0) { musicStop(); text.remove(i, 12); }
+  i = text.indexOf("[PLAY");
+  if (i >= 0) {
+    int j = text.indexOf(']', i);
+    String cmd = text.substring(i + 5, j > i ? j : text.length());
+    cmd.trim(); cmd.toLowerCase();
+    int kind = MUSIC_RADIO;
+    for (int k = 0; k < MUSIC_KINDS; k++) if (cmd.startsWith(MUSIC_WORDS[k])) kind = k;
+    int sp = cmd.indexOf(' '), minutes = sp > 0 ? cmd.substring(sp + 1).toInt() : 0;
+    pendingMusic = kind; pendingMinutes = minutes > 0 ? minutes : 30;   // starts once Clocky has finished talking
+    text.remove(i, (j > i ? j + 1 : text.length()) - i);
+  }
+  text.trim();
+}
+
+// ---- the MUSIC screen: the sounds, how long, stop ----
+const int MUSIC_TIMES[] = {15, 30, 45, 60, 90};
+int musicTimeIdx = 1;
+Btn musicBtn(int k) { return k < 3 ? Btn{12 + k * 102, 40, 94, 40} : Btn{63 + (k - 3) * 102, 88, 94, 40}; }
+Btn musicTimeBtn(int k) { return Btn{14 + k * 60, 152, 52, 34}; }
+const Btn B_MUSIC_STOP = {12, 196, 140, 40}, B_MUSIC_DONE = {168, 196, 140, 40};
+
+void drawMusic() {
+  const auto L = lgfx::textdatum_t::middle_left;
+  for (int i = 0; i < SW * SH; i++) FB[i] = pack(CREAM);
+  rrect(0, 0, SW, 30, 0, RED);
+  label("MUSIC", 14, 16, WHITE, SMALL, L);
+  char b[32];
+  if (musicKind >= 0) { snprintf(b, sizeof(b), "%s, %d min left", MUSIC_NAMES[musicKind], musicMinutesLeft()); label(b, 306, 16, WHITE, SMALL, lgfx::textdatum_t::middle_right); }
+  for (int k = 0; k < MUSIC_KINDS; k++) {
+    Btn r = musicBtn(k);
+    bool on = musicKind == k;
+    pill(r.x, r.y, r.w, r.h, on ? RED : WHITE, 40);
+    label(MUSIC_NAMES[k], r.x + r.w / 2, r.y + r.h / 2, on ? WHITE : NAVY);
+  }
+  label("Stop after", 14, 141, DIM, SMALL, L);
+  for (int k = 0; k < 5; k++) {
+    Btn r = musicTimeBtn(k);
+    bool on = musicTimeIdx == k;
+    rrect(r.x, r.y, r.w, r.h, 10, on ? NAVY : SAND);
+    snprintf(b, sizeof(b), "%d", MUSIC_TIMES[k]);
+    label(b, r.x + r.w / 2, r.y + r.h / 2, on ? WHITE : NAVY);
+  }
+  pill(B_MUSIC_STOP.x, B_MUSIC_STOP.y, B_MUSIC_STOP.w, B_MUSIC_STOP.h, musicKind >= 0 ? RED : SAND, 0);
+  label("STOP", B_MUSIC_STOP.x + B_MUSIC_STOP.w / 2, B_MUSIC_STOP.y + 20, musicKind >= 0 ? WHITE : DIM);
+  pill(B_MUSIC_DONE.x, B_MUSIC_DONE.y, B_MUSIC_DONE.w, B_MUSIC_DONE.h, NAVY, 0);
+  label("DONE", B_MUSIC_DONE.x + B_MUSIC_DONE.w / 2, B_MUSIC_DONE.y + 20, WHITE);
+}
+
 bool fetchWeather(int yday) {
+  NetUse use;
   HTTPClient http;
   String url = String("http://api.open-meteo.com/v1/forecast?latitude=") + String(wxLat, 4) +
                "&longitude=" + String(wxLon, 4) +
@@ -1369,7 +1692,7 @@ void drawClockBlock(const tm* t, bool golden, uint32_t ms) {
 }
 
 // touch areas
-const Btn B_TAB_A = {4, 0, 86, 32},   B_TAB_C = {90, 0, 86, 32}, B_TAB_M = {180, 0, 66, 32}, B_TAB_W = {248, 0, 72, 32};
+const Btn B_TAB_A = {0, 0, 64, 32}, B_TAB_C = {64, 0, 64, 32}, B_TAB_U = {128, 0, 64, 32}, B_TAB_M = {192, 0, 64, 32}, B_TAB_W = {256, 0, 64, 32};
 const Btn B_WCANCEL = {80, 194, 160, 46}, B_WSET = {50, 106, 220, 46};
 const Btn B_HUP = {60, 32, 80, 40},   B_HDN = {60, 121, 80, 40};
 const Btn B_MUP = {180, 32, 80, 40},  B_MDN = {180, 121, 80, 40};
@@ -1390,11 +1713,12 @@ void drawRoundBtn(float cx, float cy, bool up) {
 void drawSet() {
   for (int i = 0; i < SW * SH; i++) FB[i] = pack(CREAM);
   rrect(0, 0, SW, 30, 0, RED);
-  rrect(setTab == 0 ? 12 : 96, 4, 76, 22, 11, WHITE);
-  label("ALARM", 50, 16, setTab == 0 ? RED : WHITE);
-  label("CLOCK", 134, 16, setTab == 1 ? RED : WHITE);
-  label("MORE", 212, 16, WHITE);
-  label("WI-FI", 284, 16, WHITE);
+  rrect(setTab == 0 ? 2 : 66, 4, 60, 22, 11, WHITE);
+  label("ALARM", 32, 16, setTab == 0 ? RED : WHITE);
+  label("CLOCK", 96, 16, setTab == 1 ? RED : WHITE);
+  label("MUSIC", 160, 16, WHITE);
+  label("MORE", 224, 16, WHITE);
+  label("WI-FI", 288, 16, WHITE);
 
   drawRoundBtn(100, 51, true);  drawRoundBtn(220, 51, true);
   drawRoundBtn(100, 141, false); drawRoundBtn(220, 141, false);
@@ -1554,19 +1878,27 @@ void themeTopLine(const tm* t, RGB ink, RGB soft, RGB bg) {
 void odoDrum(float x, float y, float w, float h, DigitAnim& an, int d, uint32_t ms, bool hot) {
   RGB edge = hot ? mix(BLACK, AC_BLUE, 0.35f) : RGB{0x0A, 0x0A, 0x0A};
   RGB mid  = hot ? mix(AC_BLUE, WHITE, 0.12f) : RGB{0x2A, 0x2A, 0x2A};
-  for (int r = 0; r < (int)h; r++) {                                // a cylinder: light in the middle, dark at the edges
-    float v = (r - h / 2) / (h / 2);
-    fb.fillRect((int)x, (int)y + r, (int)w, 1, c888(mix(edge, mid, 1 - v * v)));
-  }
   float u = digitAnim(an, d, ms, 600), e = u * u * (3 - 2 * u), pitch = h, cy = y + h / 2;
   RGB ink = hot ? WHITE : RGB{0xF4, 0xF4, 0xF5};
-  // the drum turns upwards; numbers are a whole drum apart, so only the one showing is seen
-  if (u < 1) glyphClip(gOdo, an.prev, x + w / 2, cy - e * pitch, ink, (int)y, (int)(y + h));
-  glyphClip(gOdo, d, x + w / 2, cy + (1 - e) * pitch, ink, (int)y, (int)(y + h));
-  for (int r = 0; r < (int)h; r++) {                                // shade the top and bottom of the drum
-    float v = fabsf((r - h / 2) / (h / 2));
-    int a = (int)(v * v * v * 235);
-    if (a > 8) for (int i = 0; i < (int)w; i++) px((int)x + i, (int)y + r, BLACK, a);
+  // a cylinder: light in the middle, dark towards the top and bottom, digits shaded the same way.
+  // The drum turns upwards; numbers are a whole drum apart, so only the one showing is seen
+  float c0 = cy - e * pitch, c1 = cy + (1 - e) * pitch;              // centres of the old and the new number
+  int ox = (int)lroundf(x + w / 2 - gOdo.w / 2.0f);
+  for (int r = 0; r < (int)h; r++) {
+    int py = (int)y + r;
+    if (py < 0 || py >= SH) continue;
+    float v = (r - h / 2) / (h / 2), shade = fabsf(v * v * v) * 0.92f;
+    RGB bg = mix(mix(edge, mid, 1 - v * v), BLACK, shade), k = mix(ink, BLACK, shade);
+    uint16_t pb = pack(bg), *row = &FB[py * SW + (int)x];
+    for (int i = 0; i < (int)w; i++) row[i] = pb;
+    for (int n = 0; n < 2; n++) {
+      if (n == 0 && u >= 1) continue;
+      const uint8_t* m = gOdo.mask[n ? d : an.prev];
+      int gr = (int)floorf(py + 0.5f - (n ? c1 : c0) + gOdo.h / 2.0f);
+      if (!m || gr < 0 || gr >= gOdo.h) continue;
+      const uint8_t* mr = m + gr * gOdo.w;
+      for (int i = 0; i < gOdo.w; i++) if (mr[i]) px(ox + i, py, k, mr[i]);
+    }
   }
   fb.fillRect((int)x, (int)(cy - h * 0.12f), (int)w, 1, c888(mix(mid, WHITE, 0.08f)));   // faint highlight
 }
@@ -1822,6 +2154,16 @@ void nixieTube(float x, float y, float w, float h, int d, float bright) {
   capsule(x + 8, y + 18, x + 8, y + h - 18, 1.3f, WHITE, 26);      // a glint on the glass
 }
 
+uint16_t* nixCache[10][2];                                         // finished tubes: digit, flicker
+
+void nixieTubeCached(int x, int y, int w, int h, int d, bool dim) {
+  uint16_t*& c = nixCache[d][dim];
+  if (c) { for (int r = 0; r < h; r++) memcpy(&FB[(y + r) * SW + x], c + r * w, w * 2); return; }
+  nixieTube(x, y, w, h, d, dim ? 0.9f : 1.0f);                      // the case behind is the same at every x
+  c = (uint16_t*)allocBig(w * h * 2);
+  if (c) for (int r = 0; r < h; r++) memcpy(c + r * w, &FB[(y + r) * SW + x], w * 2);
+}
+
 void drawClockNixie(const tm* t, uint32_t ms) {
   const Theme& th = THEMES[themeIdx];
   const RGB soft = {0x9C, 0x7A, 0x5C};
@@ -1836,12 +2178,12 @@ void drawClockNixie(const tm* t, uint32_t ms) {
   static int shown = -1; static uint32_t scrambleMs = 0;
   int key = v[0] * 1000 + v[1] * 100 + v[2] * 10 + v[3];
   if (key != shown) { shown = key; scrambleMs = ms; }
-  const float X[4] = {16, 84, 172, 240};
+  const int X[4] = {16, 84, 172, 240};
   for (int i = 0; i < 4; i++) {
     int d = v[i];
     if (ms - scrambleMs < 560 + i * 120u) { d = (int)(((ms / 70) * 7 + i * 3 + (ms / 70) % 5) % 10); themeBusy = true; }
     uint32_t f = (ms / 160) * 2654435761u + i * 40503u;            // a slight flicker
-    nixieTube(X[i], 44, 64, 154, d, (f >> 28) == 0 ? 0.9f : 1.0f);
+    nixieTubeCached(X[i], 44, 64, 154, d, (f >> 28) == 0);
   }
   if ((ms / 1000) % 2 == 0) { disc(160, 104, 4, {0xFF, 0x8A, 0x2B}); disc(160, 140, 4, {0xFF, 0x8A, 0x2B}); }
 }
@@ -1964,6 +2306,7 @@ char settingsPin[7] = "";
 String azEndpoint, azKey, azStt, azChat, azTts;
 String azName = "Clocky", azVoice = AZURE_VOICE;   // the assistant's name and its Azure Speech voice
 String azVoiceAr = AZURE_VOICE_AR;                 // the voice for answers in Arabic
+String listenerAges;                               // who listens, for the stories, e.g. "9 and 12" (settings page)
 String wakeWords = "Good morning! Time to wake up!";   // what Clocky says when the alarm sound is its voice
 
 String field(const char* labelText, const char* name, const String& value, const char* type = "text", const char* hint = "") {
@@ -1985,11 +2328,14 @@ void handleSettingsPage() {
   page += field("Speech-to-text deployment", "stt", azStt);
   page += field("Chat deployment", "chat", azChat);
   page += field("Text-to-speech deployment (optional)", "tts", azTts);
+  page += F("<h3>Music</h3>");
+  page += field("Radio station (an MP3 stream address)", "rad", radioUrl, "text", RADIO_URL);
   page += F("<h3>Things that need a keyboard</h3><p>Theme, alarm sound and the volumes are set on the clock: tap it, then MORE.</p>");
   page += field("Assistant's name", "nm", azName);
   page += field("Voice (an Azure Speech voice name)", "vc", azVoice, "text", AZURE_VOICE);
   page += field("Voice for Arabic answers", "va2", azVoiceAr, "text", AZURE_VOICE_AR);
   page += field("Wake-up words (when the alarm sound is the voice)", "ww", wakeWords);
+  page += field("Ages of the children who listen (for bedtime stories)", "ag", listenerAges, "text", "e.g. 9 and 12");
   page += field("Weather place: latitude", "lat", String(wxLat, 4));
   page += field("Weather place: longitude", "lon", String(wxLon, 4));
   page += F("<button>Save</button></form>");
@@ -2005,6 +2351,7 @@ void handleSettingsSave() {
   if (web.hasArg("th")) { themeIdx = constrain(web.arg("th").toInt(), 0, THEME_COUNT - 1); prefs.putUChar("theme2", themeIdx); }
   if (web.hasArg("as")) { alarmSound = constrain(web.arg("as").toInt(), 0, TUNE_COUNT); prefs.putUChar("a_snd", alarmSound); }
   if (web.hasArg("ww")) { wakeWords = web.arg("ww"); wakeWords.trim(); prefs.putString("a_words", wakeWords); }
+  if (web.hasArg("ag")) { listenerAges = web.arg("ag"); listenerAges.trim(); prefs.putString("ages", listenerAges); }
   if (web.hasArg("vv")) volVoice = constrain(web.arg("vv").toInt(), 0, 100) / 100.0f;
   if (web.hasArg("va")) volAlarm = constrain(web.arg("va").toInt(), 0, 100) / 100.0f;
   if (web.hasArg("nm")) { azName = web.arg("nm"); azName.trim(); if (!azName.length()) azName = "Clocky"; }
@@ -2013,6 +2360,7 @@ void handleSettingsSave() {
   azEndpoint = web.arg("ep"); azStt = web.arg("stt"); azChat = web.arg("chat"); azTts = web.arg("tts");
   azEndpoint.trim(); azStt.trim(); azChat.trim(); azTts.trim();
   if (web.arg("key").length()) azKey = web.arg("key");               // empty = keep the saved key
+  if (web.hasArg("rad")) { radioUrl = web.arg("rad"); radioUrl.trim(); if (!radioUrl.length()) radioUrl = RADIO_URL; prefs.putString("radio", radioUrl); }
   prefs.putFloat("lat", wxLat); prefs.putFloat("lon", wxLon);
   prefs.putFloat("vol_v", volVoice); prefs.putFloat("vol_a", volAlarm);
   prefs.putString("az_name", azName); prefs.putString("az_voice", azVoice); prefs.putString("az_voice_ar", azVoiceAr);
@@ -2145,7 +2493,7 @@ bool azSetUp() {
 
 // Clocky can be used right now. Without this, holding the screen does nothing
 bool azReady() {
-  return WiFi.status() == WL_CONNECTED && azEndpoint.length() && azKey.length() && azStt.length() && azChat.length();
+  return (WiFi.status() == WL_CONNECTED || (powerSave && wifiSsid.length())) && azEndpoint.length() && azKey.length() && azStt.length() && azChat.length();
 }
 
 String jsonEscape(const String& in) {
@@ -2207,6 +2555,7 @@ public:
 
 // POST to the Azure resource; the reply goes into `out` (binary) or `text`
 int azPost(const char* what, const String& path, const char* type, uint8_t* body, size_t len, String* text, BufStream* out) {
+  NetUse use;
   NetworkClientSecure client;
   client.useBuiltinCACertBundle();                                  // checks the server's certificate
   HTTPClient http;
@@ -2258,6 +2607,10 @@ int memCount = 0;
 uint32_t memMs = 0;
 
 // the answer to a question
+
+// who the stories are for: the ages from the settings page, or older children in general
+String storyAudience() { return listenerAges.length() ? "children aged " + listenerAges : String("children aged about 10 to 14"); }
+
 String azChatAnswer(const String& question) {
   if (memCount && millis() - memMs > 300000) memCount = 0;
   time_t now = time(nullptr); tm t; localtime_r(&now, &t);
@@ -2265,25 +2618,38 @@ String azChatAnswer(const String& question) {
   String sys = "You are " + azName + ", a cheerful 8-year-old kid who lives inside this bedside alarm clock and is the friend of "
                "the child who owns it. Talk the way a kind, playful 8-year-old talks: simple words, short sentences. If asked, "
                "your name is " + azName + " and you are 8 years old. Answer in the language of the question, in one or two short "
-               "sentences. If the question is in Arabic, answer in Egyptian Arabic, the everyday dialect people speak in Egypt. You love playing "
+               "sentences (a story can be longer, see below). If the question is in Arabic, answer in Egyptian Arabic, the everyday dialect people speak in Egypt. You love playing "
                "talking games when asked: riddles, guess the animal, a quiz, counting or word games. Explain the game in one sentence, "
                "then play it one step at a time: ask one thing, wait for the answer, say if it was right, keep score if the game has "
                "one, and follow the earlier messages to know where the game is. When the child says goodbye or good night, or wants to "
-               "stop talking or playing, say a short goodbye and put [BYE] at the very end of your reply. Keep everything suitable for a young child. No lists, no emojis, no markdown. It is ";
+               "stop talking or playing, say a short goodbye and put [BYE] at the very end of your reply. "
+               "When asked for a bedtime story, tell one made-up story of about 200 to 300 words written for " + storyAudience() + ": "
+               "a real plot with characters their age, adventure, mystery, friendship or humour, nothing babyish, that slows down "
+               "and ends calm and peaceful, in the language they asked in, and put [STORY] at the very end. "
+               "You can play sounds on the clock: relaxing music from the radio, lullaby melodies, rain, ocean waves or soft noise. "
+               "When the child asks for music or sounds, for example to relax or to fall asleep, answer with one short friendly sentence "
+               "and put [PLAY x N] at the very end, where x is radio, lullaby, rain, ocean or noise (radio when they just say music) and N "
+               "is the minutes they asked for, 30 if they did not say, at most 120. To stop the music, put [STOP MUSIC] at the end. "
+               "Keep everything suitable for " + storyAudience() + ". No lists, no emojis, no markdown. It is ";
   sys += when; sys += ".";
   if (wx.ok && wx.day == t.tm_yday) {
     sys += " Today's weather: "; sys += String(wx.tmin, 0); sys += " to "; sys += String(wx.tmax, 0);
     sys += " C, "; sys += wxHint(); sys += ".";
   }
   for (int withEffort = 1; withEffort >= 0; withEffort--) {         // older models refuse reasoning_effort: then without it
-    String body = "{\"model\":\"" + jsonEscape(azChat) + "\",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sys) + "\"}";
+    String msgs = "\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sys) + "\"}";
     for (int i = 0; i < memCount; i++)                                // what was said before, oldest first
-      body += ",{\"role\":\"user\",\"content\":\"" + jsonEscape(memAsk[i]) + "\"},{\"role\":\"assistant\",\"content\":\"" +
+      msgs += ",{\"role\":\"user\",\"content\":\"" + jsonEscape(memAsk[i]) + "\"},{\"role\":\"assistant\",\"content\":\"" +
               jsonEscape(memAnswer[i]) + "\"}";
-    body += ",{\"role\":\"user\",\"content\":\"" + jsonEscape(question) + "\"}],\"max_completion_tokens\":600";
-    body += withEffort ? ",\"reasoning_effort\":\"low\"}" : "}";
+    msgs += ",{\"role\":\"user\",\"content\":\"" + jsonEscape(question) + "\"}";
     String reply;
-    int code = azPost("chat", "/openai/v1/chat/completions", "application/json", (uint8_t*)body.c_str(), body.length(), &reply, nullptr);
+    int code = 0;
+    for (int round = 0; round < 3; round++) {
+      String body = "{\"model\":\"" + jsonEscape(azChat) + "\"," + msgs + "],\"max_completion_tokens\":1500";   // room for a story
+      body += withEffort ? ",\"reasoning_effort\":\"low\"}" : "}";
+      code = azPost("chat", "/openai/v1/chat/completions", "application/json", (uint8_t*)body.c_str(), body.length(), &reply, nullptr);
+      break;
+    }
     if (code == 200) {
       String answer = jsonString(reply, "content");
       if (answer.length()) {                                          // remember this turn; the oldest one drops out
@@ -2376,10 +2742,11 @@ void drawAnswer() {
 BufStream* speech = nullptr;
 int speechRate = 16000;
 
-bool azFetchSpeech(const String& text) {
+bool azFetchSpeech(const String& text, bool story = false) {
+  NetUse use;
   if (!audioOk) return false;
   delete speech;
-  speech = new BufStream(24000 * 2 * 30);                           // up to 30 s
+  speech = new BufStream(constrain((int)text.length() * 3500, 24000 * 2 * 30, 24000 * 2 * 110));   // 30 s, more for a story
   if (azTts.length()) {
     String body = "{\"model\":\"" + jsonEscape(azTts) + "\",\"input\":\"" + jsonEscape(text) + "\",\"voice\":\"alloy\",\"response_format\":\"pcm\"}";
     int code = azPost("text-to-speech", "/openai/deployments/" + azTts + "/audio/speech?api-version=" AZURE_API_VERSION,
@@ -2400,7 +2767,8 @@ bool azFetchSpeech(const String& text) {
   bool arabic = isArabic(text);
   const String& voice = arabic ? azVoiceAr : azVoice;
   String ssml = "<speak version='1.0' xml:lang='" + voice.substring(0, 5) + "'><voice name='" + voice + "'>" +
-                (arabic ? "<prosody pitch='+18%' rate='+4%'>" + safe + "</prosody>" : safe) + "</voice></speak>";
+                (arabic ? "<prosody pitch='+18%' rate='" + String(story ? "-8%" : "+4%") + "'>" + safe + "</prosody>"
+                        : story ? "<prosody rate='-12%'>" + safe + "</prosody>" : safe) + "</voice></speak>";   // stories slowly
   NetworkClientSecure client;
   client.useBuiltinCACertBundle();
   HTTPClient http;
@@ -2557,9 +2925,10 @@ int recordHandsFree() {
 volatile bool azBusy = false;
 bool azTyped = false, azSpoken = false, azQuietFail = false;
 bool azBye = false;              // Clocky's last reply was a goodbye: the conversation is over
+bool azStory = false;            // ... was a bedtime story: told slowly, and no listening afterwards
 
 void azWorker(void*) {
-  azSpoken = false; azBye = false;
+  azSpoken = false; azBye = false; azStory = false;
   if (!azTyped) { askText = azTranscribe(); Serial.printf("Heard: %s\n", askText.c_str()); }
   if (!askText.length() && azQuietFail) answerText = "";            // heard nothing useful after an answer: just stop
   else {
@@ -2570,9 +2939,13 @@ void azWorker(void*) {
       int bye = answerText.indexOf("[BYE]");                        // the model marks a goodbye this way
       azBye = bye >= 0;
       if (azBye) { answerText.remove(bye, 5); answerText.trim(); }
+      int story = answerText.indexOf("[STORY]");                    // ... and a bedtime story
+      azStory = story >= 0;
+      if (azStory) answerText.remove(story, 7);
+      musicFromReply(answerText);                                   // [PLAY rain 20] or [STOP MUSIC]
     }
     Serial.printf("Answer: %s%s\n", answerText.c_str(), azBye ? " (goodbye)" : "");
-    azSpoken = azFetchSpeech(answerText);
+    azSpoken = azFetchSpeech(answerText, azStory);
   }
   azBusy = false;
   vTaskDelete(nullptr);
@@ -2580,7 +2953,19 @@ void azWorker(void*) {
 
 // The whole exchange. `typed` skips the recording (serial "ask"), fixedMs records without a finger
 // (serial "hear"). After Clocky has spoken it listens for a reply by itself, when that is switched on.
+// while Clocky listens and talks the music waits; music it was asked for starts afterwards
+struct MusicWhileTalking {
+  MusicWhileTalking() { musicPause = true; }
+  ~MusicWhileTalking() {
+    musicPause = false;
+    if (pendingMusic >= 0) { musicStart(pendingMusic, pendingMinutes); pendingMusic = MUSIC_OFF; }
+  }
+};
+
 void runAssistant(const char* typed, uint32_t fixedMs) {
+  MusicWhileTalking music;
+  cpuSpeed(240);                                                     // recording, TLS and playback need the speed
+  netWake();                                                         // Wi-Fi connects while the question is asked
   int how = 0;
   bool handsFree = false;
   for (int turn = 0; turn < 12; turn++) {
@@ -2601,6 +2986,7 @@ void runAssistant(const char* typed, uint32_t fixedMs) {
     delete speech; speech = nullptr;
     typed = nullptr; fixedMs = 0;
     if (azBye) { memCount = 0; screen = SCR_CLOCK; return; }        // goodbye: back to the clock, and start fresh next time
+    if (azStory || pendingMusic >= 0) { screen = SCR_CLOCK; return; }   // after a story or with music: quiet, no listening
     if (how == 2) { handsFree = false; continue; }                  // finger still down: listen to the next question
     if (how == 0 && azSpoken && autoListen) { handsFree = true; continue; }   // listen for a reply
     break;
@@ -2613,7 +2999,7 @@ void runAssistant(const char* typed, uint32_t fixedMs) {
 }
 
 // ---------------- Settings on the clock: theme, alarm sound, volumes ----------------
-// Five rows, each with a left and a right arrow. Saved when you press DONE.
+// Seven rows, each with a left and a right arrow. Saved when you press DONE.
 const Btn B_MORE_DONE = {80, 200, 160, 40};
 
 void saveMore() {
@@ -2621,24 +3007,25 @@ void saveMore() {
   prefs.putFloat("vol_v", volVoice); prefs.putFloat("vol_a", volAlarm);
   prefs.putBool("auto_l", autoListen);
   prefs.putUChar("dim_min", dimMin);
+  prefs.putBool("p_save", powerSave);
   previewTune = -1;
 }
 
 void drawSideArrow(float cx, float cy, int dir) {
-  disc(cx, cy + 2, 13, SAND);
-  disc(cx, cy, 13, WHITE);
+  disc(cx, cy + 2, 11, SAND);
+  disc(cx, cy, 11, WHITE);
   capsule(cx - dir * 3, cy - 5, cx + dir * 3, cy, 2, RED);
   capsule(cx + dir * 3, cy, cx - dir * 3, cy + 5, 2, RED);
 }
 
 void drawMore() {
   const auto L = lgfx::textdatum_t::middle_left;
-  static const char* const NAMES[6] = {"Theme", "Alarm", "Voice vol", "Alarm vol", "Listen", "Dim after"};
+  static const char* const NAMES[7] = {"Theme", "Alarm", "Voice vol", "Alarm vol", "Listen", "Dim after", "Power"};
   for (int i = 0; i < SW * SH; i++) FB[i] = pack(CREAM);
   rrect(0, 0, SW, 30, 0, RED);
   label("SETTINGS", 14, 16, WHITE, SMALL, L);
-  for (int r = 0; r < 6; r++) {
-    int y = 44 + r * 28;
+  for (int r = 0; r < 7; r++) {
+    int y = 42 + r * 24;
     label(NAMES[r], 14, y, DIM, SMALL, L);
     drawSideArrow(122, y, -1);
     drawSideArrow(294, y, 1);
@@ -2653,6 +3040,7 @@ void drawMore() {
       if (dimMin) snprintf(m, sizeof(m), "%d min", dimMin); else snprintf(m, sizeof(m), "Never");
       label(m, 208, y, NAVY);
     }
+    else if (r == 6) label(powerSave ? "Saver" : "Normal", 208, y, NAVY);
     else {                                                            // volume bar
       float v = r == 2 ? volVoice : volAlarm;
       rrect(150, y - 5, 116, 10, 5, SAND);
@@ -2676,6 +3064,7 @@ void wakeWorker(void*) {
 }
 
 void startRinging() {
+  musicStop();
   screen = SCR_RING;
   ringStartMs = millis();
   ringMute = false; wakeReady = false; lastWakeMs = 0;
@@ -2783,6 +3172,19 @@ void handleCommand(char* line) {
 #endif
   else if (!strcmp(line, "diag")) { drawDiag(); Serial.println("ok"); }
   else if (!strcmp(line, "pomo")) { pomoTap(millis()); Serial.println(pomoMode ? "pomodoro: focus" : "pomodoro: stopped"); }
+  else if (!strcmp(line, "music")) {                               // music [radio|lullaby|rain|ocean|noise|stop] [minutes]
+    String a = arg ? arg : ""; a.toLowerCase();
+    if (a.startsWith("stop")) musicStop();
+    else for (int k = 0; k < MUSIC_KINDS; k++)
+      if (a.startsWith(MUSIC_WORDS[k])) { int sp = a.indexOf(' '); musicStart(k, sp > 0 ? a.substring(sp + 1).toInt() : 30); }
+    Serial.printf("music: %s, %d min left, radio decoded %.1f s, free PSRAM %u KB\n", musicKind >= 0 ? MUSIC_NAMES[musicKind] : "off",
+                  musicMinutesLeft(), radioHead / (float)SR, (unsigned)(ESP.getFreePsram() / 1024));
+  }
+  else if (!strcmp(line, "psave")) {                               // psave [0|1]: the power saver, and is Wi-Fi on?
+    if (arg) { powerSave = atoi(arg) != 0; prefs.putBool("p_save", powerSave); }
+    Serial.printf("power saver %s, Wi-Fi %s\n", powerSave ? "on" : "off",
+                  netUp() ? "connected" : WiFi.getMode() == WIFI_OFF ? "off" : "connecting");
+  }
   else if (!strcmp(line, "fps")) { fpsLog = !fpsLog; Serial.printf("fps log %s\n", fpsLog ? "on" : "off"); }
   else if (!strcmp(line, "btn")) {                                 // watch the top button for 20 s
     Serial.printf("btn: IO%d=%d (1 = released)\n", PIN_BTN, digitalRead(PIN_BTN));
@@ -2909,6 +3311,8 @@ void setup() {
   azStt = prefs.getString("az_stt", ""); azChat = prefs.getString("az_chat", ""); azTts = prefs.getString("az_tts", "");
   azName = prefs.getString("az_name", "Clocky"); azVoice = prefs.getString("az_voice", AZURE_VOICE);
   azVoiceAr = prefs.getString("az_voice_ar", AZURE_VOICE_AR);
+  radioUrl = prefs.getString("radio", RADIO_URL);
+  listenerAges = prefs.getString("ages", "");
   volVoice = prefs.getFloat("vol_v", VOLUME_MAX); volAlarm = prefs.getFloat("vol_a", VOLUME_MAX);
   // "theme2" since the list shrank to two; an old choice of Pixel jump (then number 5) is kept
   themeIdx = prefs.isKey("theme2") ? prefs.getUChar("theme2", 0) : (prefs.getUChar("theme", 0) == 5 ? THEME_PIXEL : 0);
@@ -2916,6 +3320,7 @@ void setup() {
   alarmSound = min((int)prefs.getUChar("a_snd", 0), TUNE_COUNT);
   autoListen = prefs.getBool("auto_l", true);
   dimMin = prefs.getUChar("dim_min", 5);
+  powerSave = prefs.getBool("p_save", false);
   wakeWords = prefs.getString("a_words", wakeWords);
   if (!wifiSsid.length() && strlen(WIFI_SSID) && strcmp(WIFI_SSID, "YourWiFi")) { wifiSsid = WIFI_SSID; wifiPass = WIFI_PASS; }
   wifiConnect();
@@ -2985,9 +3390,17 @@ void loop() {
     }
   }
 
+  // ---- power saver: Wi-Fi off when nothing has used it for 30 s (once the time is known) ----
+  if (screen == SCR_WIFI || portal || settingsOn) netWake();
+  if (!powerSave && !portal && wifiSsid.length() && WiFi.getMode() == WIFI_OFF) wifiConnect();   // switched back off
+  if (powerSave && WiFi.getMode() != WIFI_OFF && !netBusy && !ringing && dateKnown && ms - netUseMs > 30000) {
+    WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+  }
+
   // ---- brightness ----
-  int bright = BRIGHT_DAY;
-  if (screen == SCR_CLOCK && night && ms > boostUntilMs) bright = BRIGHT_NIGHT;
+  int bright = powerSave ? BRIGHT_SAVE : BRIGHT_DAY;
+  bool screenOff = powerSave && screen == SCR_CLOCK && night && ms > boostUntilMs;   // dark at night until touched
+  if (screen == SCR_CLOCK && night && ms > boostUntilMs) bright = screenOff ? 0 : BRIGHT_NIGHT;
   dimActive = screen == SCR_CLOCK && dimMin && ms - lastInputMs > dimMin * 60000UL && ms > boostUntilMs;
   if (dimActive) bright = min(bright, BRIGHT_DIM);                  // no one has touched it for a while
   static int lastBright = -1;
@@ -3001,6 +3414,7 @@ void loop() {
       // top button: a short press on a dimmed or sleeping screen only wakes it, otherwise it
       // cancels a snooze; holding it talks to Clocky (when Clocky is set up), even from standby
       if (shortPress && btnWoke) { if (night) boostUntilMs = ms + 10000; }
+      else if (shortPress && musicKind >= 0) { musicStop(); beep(900); }
       else if (shortPress) { if (snoozeUntil) { snoozeUntil = 0; beep(900); } else beep(); }
       else if (longPress && azReady()) { if (night) boostUntilMs = ms + 10000; beep(1700); runAssistant(nullptr, 0); break; }
       else if (longPress && btnWoke) { if (night) boostUntilMs = ms + 10000; }
@@ -3030,12 +3444,18 @@ void loop() {
       }
 #endif
       // weather: once a day, right after the date changes or the clock starts; a failed try waits 10 minutes
-      if (tOk && dateKnown && WiFi.status() == WL_CONNECTED && wx.day != t.tm_yday &&
+      if (tOk && dateKnown && (WiFi.status() == WL_CONNECTED || (powerSave && wifiSsid.length())) && wx.day != t.tm_yday &&
           (!wxTryMs || ms - wxTryMs > 600000)) {
         wxTryMs = ms | 1;
         fetchWeather(t.tm_yday);
       }
-      frameMs = ((night && ms > boostUntilMs) || themeIdx == THEME_WORLD) ? 1000 : 66;   // the map changes slowly
+      // redraw only as often as something on the face moves (a new second always redraws, below)
+      bool sleeping = night && ms > boostUntilMs;
+      frameMs = (sleeping || themeIdx == THEME_WORLD) ? 1000                      // the map changes slowly
+              : (themeIdx == THEME_BLOCK || (hasChar() && themeIdx == 0)) ? 66      // the character moves
+              : themeIdx == 0 ? 200                                               // the sun bobs
+              : (themeIdx == THEME_POMO && pomoMode != POMO_IDLE) ? 100           // the pulsing dot
+              : 500;                                                              // colons blink twice a second
       if (themeIdx == THEME_PIXEL && pixBusy && !(night && ms > boostUntilMs)) frameMs = 0;   // as smooth as the screen allows
       if (themeIdx >= THEME_ODO && themeBusy && !(night && ms > boostUntilMs)) frameMs = 0;
       break;
@@ -3057,6 +3477,7 @@ void loop() {
       if (touch && heldMs > 6000 && ty < 30) { startCal(); beep(700); break; }   // long hold on the red bar: recalibrate touch
       if (tap && hit(B_TAB_W, tx, ty)) { closeSet(); screen = SCR_WIFI; beep(); break; }
       if (tap && hit(B_TAB_M, tx, ty)) { closeSet(); screen = SCR_MORE; beep(); break; }
+      if (tap && hit(B_TAB_U, tx, ty)) { closeSet(); screen = SCR_MUSIC; lastInputMs = ms; beep(); break; }
       if (tap && setTab == 0 && hit(B_TOG, tx, ty)) { alarmOn = !alarmOn; beep(); }
       if (tap && hit(B_DAYS, tx, ty)) {
         int wd = ((tx - B_DAYS.x) / 42 + 1) % 7;
@@ -3105,10 +3526,25 @@ void loop() {
       break;
     }
 
+    case SCR_MUSIC: {
+      if (tap) {
+        for (int k = 0; k < MUSIC_KINDS; k++)
+          if (hit(musicBtn(k), tx, ty)) { musicStart(k, MUSIC_TIMES[musicTimeIdx]); beep(1700); }
+        for (int k = 0; k < 5; k++)
+          if (hit(musicTimeBtn(k), tx, ty)) {
+            musicTimeIdx = k; beep(1700);
+            if (musicKind >= 0) musicEndMs = millis() + MUSIC_TIMES[k] * 60000UL;   // a new time for what plays
+          }
+        if (hit(B_MUSIC_STOP, tx, ty)) { musicStop(); beep(900); }
+      }
+      if ((tap && hit(B_MUSIC_DONE, tx, ty)) || shortPress || ms - lastInputMs > 30000) { screen = SCR_CLOCK; beep(1300); }
+      frameMs = 1000;
+      break;
+    }
     case SCR_MORE: {
       int dir = (tx >= 100 && tx < 146) ? -1 : (tx >= 270) ? 1 : 0;
       if (tap && dir && ty >= 30 && ty < 198) {
-        int row = (ty - 30) / 28;
+        int row = (ty - 30) / 24;
         if (row == 0) themeIdx = (themeIdx + dir + THEME_COUNT) % THEME_COUNT;
         else if (row == 1) {
           alarmSound = (alarmSound + dir + TUNE_COUNT + 1) % (TUNE_COUNT + 1);
@@ -3122,6 +3558,7 @@ void loop() {
           while (k < n - 1 && DIM_CHOICES[k] != dimMin) k++;
           dimMin = DIM_CHOICES[(k + dir + n) % n];
         }
+        else if (row == 6) powerSave = !powerSave;
         else {
           float& v = row == 2 ? volVoice : volAlarm;
           v = constrain(lroundf(v * 10) + dir, 0L, 10L) / 10.0f;
@@ -3153,12 +3590,22 @@ void loop() {
 
   pomoUpdate(ms);                                                   // the Pomodoro timer runs on every screen
 
+  // every new second is drawn on time. Frames are drawn at full speed, then the processor
+  // waits at 80 MHz while the clock face is idle
+  static int lastSec = -1;
+  if (tOk && t.tm_sec != lastSec) { lastSec = t.tm_sec; if (screen == SCR_CLOCK) redraw = true; }
+  musicService();
+  uint32_t idleMhz = screen == SCR_CLOCK && !ringing && frameMs != 0 && !portal && !settingsOn && musicKind != MUSIC_RADIO ? 80 : 240;
+  cpuSpeed(idleMhz);
+
   // ---- draw ----
   static uint32_t lastFrame = 0;
   static Screen lastScreen = SCR_RING;
-  if (redraw || screen != lastScreen || ms - lastFrame >= frameMs) {
+  if (screenOff && !redraw) {}                                       // nothing to draw on a dark screen
+  else if (redraw || screen != lastScreen || frameMs == 0 || ms / frameMs != lastFrame / frameMs) {   // on the beat, so blinks stay even
     if (fpsLog) fpsGapMax = max(fpsGapMax, ms - lastFrame);
     lastFrame = ms; lastScreen = screen;
+    cpuSpeed(240);
     uint32_t drawUs = micros();
     if (screen == SCR_CLOCK) {
       if (night && ms > boostUntilMs) drawClockSleep(tOk ? &t : nullptr);
@@ -3180,9 +3627,11 @@ void loop() {
     else if (screen == SCR_SPLASH) drawSplash(ms);
     else if (screen == SCR_ANSWER) drawAnswer();
     else if (screen == SCR_MORE) drawMore();
+    else if (screen == SCR_MUSIC) drawMusic();
     else                         drawRing(tOk ? &t : nullptr, ms);
     uint32_t pushUs = micros();
     fb.pushSprite(0, 0);
+    cpuSpeed(idleMhz);
     if (fpsLog) {                                                   // serial "fps": how long frames take
       fpsDraw += pushUs - drawUs; fpsPush += micros() - pushUs; fpsN++;
       if (ms - fpsMs >= 1000) {

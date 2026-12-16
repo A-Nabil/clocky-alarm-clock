@@ -128,7 +128,7 @@ Animations longer than 48 frames are thinned out, and more if everything togethe
 | Clock | Tap the screen | Open alarm setup. Hold an arrow to change the number quickly |
 | Alarm setup | Tap a weekday | Switch the alarm on or off for that day. Monday to Friday are on at the start |
 | Alarm setup | Tap CLOCK | Set the time of day and today's weekday by hand |
-| Alarm setup | Tap MORE | Theme, alarm sound (it plays once when you pick it), assistant voice volume, alarm volume, whether Clocky listens by itself after answering, and how soon the screen dims when nobody touches it (Never, 1, 2, 5, 10 or 30 minutes; the first tap on a dimmed clock only wakes it), each with left and right arrows |
+| Alarm setup | Tap MORE | Theme, alarm sound (it plays once when you pick it), assistant voice volume, alarm volume, whether Clocky listens by itself after answering, the power saver, and how soon the screen dims when nobody touches it (Never, 1, 2, 5, 10 or 30 minutes; the first tap on a dimmed clock only wakes it), each with left and right arrows |
 | Alarm setup | Tap WI-FI, then SET UP | The clock opens its own Wi-Fi network and shows its name and password. Join it with your phone, open the page it shows, pick your home Wi-Fi and type its password |
 | Alarm setup | Tap WI-FI, then SETTINGS PAGE | The clock shows a web address and a PIN. Open the address on a phone or PC on the same Wi-Fi to set the voice assistant's Azure details, and the few things that need a keyboard: the assistant's name and voices, the wake-up words and the weather place |
 | Clock | Hold a finger on the screen, ask a question, let go | A robot face listens, thinks and speaks the answer. A tap stops it talking; holding the screen stops it and listens to a new question. Needs Wi-Fi and the Azure details on the settings page |
@@ -148,6 +148,29 @@ Animations longer than 48 frames are thinned out, and more if everything togethe
 - Clocky remembers the last six turns for five minutes, so it can play talking games: ask it for a riddle, a guessing game or a quiz, then just answer: after Clocky has spoken it listens by itself for up to 7 seconds (a tap cancels). Say goodbye or good night and Clocky says bye and goes back to the clock. Switch the listening off under MORE > Listen, and then you hold the screen for every answer.
 - The board has no clock battery. With Wi-Fi set up, the clock fetches the time and date at every start; without it you set them by hand after every restart.
 - From 22:00 to 07:00 the screen dims and shows only the time and the alarm time on black. A tap brings the full clock back for 10 seconds.
+
+## Music and bedtime stories
+
+Tap the clock, then **MUSIC**, or just ask Clocky ("play rain sounds for 20 minutes", "play some relaxing music", "stop the music").
+
+- **Radio:** calm music from an internet radio station, by default [SomaFM Drone Zone](https://somafm.com/dronezone/) (free, no ads). Change the station on the settings page (any MP3 stream). If there is no Wi-Fi or the station does not answer, the clock plays the ocean instead.
+- **Lullaby:** a music box playing Brahms' Lullaby and Twinkle, Twinkle, Little Star, with slow quiet notes in between.
+- **Rain, Ocean, Noise:** made on the clock itself, so they work without Wi-Fi.
+- **Stop after** 15, 30, 45, 60 or 90 minutes; the last minute fades out. A short press on the top button stops the music, and so does the alarm. While Clocky listens or talks, the music waits.
+
+Ask Clocky for a **bedtime story** and it makes one up and reads it slowly, then stays quiet. Put the listeners' ages on the settings page ("Ages of the children who listen") so the stories suit them; without it they are written for about 10 to 14.
+
+The radio uses the [libhelix](https://github.com/pschatzmann/arduino-libhelix) MP3 decoder: `arduino-cli lib install --git-url https://github.com/pschatzmann/arduino-libhelix.git` (with `ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL=true`). Over USB serial, `music rain 20` / `music stop` test it.
+
+## Power saver
+
+The clock always saves what it can without you noticing: it redraws only when something on the screen moves, and the processor slows down (80 MHz) between frames while the clock face is idle.
+
+**MORE > Power: Saver** saves more, at a small cost:
+
+- The screen is dimmer by day (`BRIGHT_SAVE` in `config.h`).
+- At night the screen is off. Tap it or press the top button to see the time for 10 seconds. The alarm still rings and lights the screen.
+- Wi-Fi is on only while something needs it: Clocky, the weather once a day (which also sets the clock), and the WI-FI screen. Clocky starts connecting as soon as you start talking, so the wait is short, but the first answer can take a few seconds longer.
 
 ## Ideas for later
 
