@@ -149,6 +149,10 @@ Animations longer than 48 frames are thinned out, and more if everything togethe
 - The board has no clock battery. With Wi-Fi set up, the clock fetches the time and date at every start; without it you set them by hand after every restart.
 - From 22:00 to 07:00 the screen dims and shows only the time and the alarm time on black. A tap brings the full clock back for 10 seconds.
 
+## The alarm
+
+The tunes (Sunrise, Bells, Bounce, Gentle) play on soft bells, start quietly and get louder over 30 seconds. With **Clocky's voice** as the alarm sound, Clocky says something new every 15 seconds or so between the tunes: first a cheerful good morning with the day and the weather, then playful nudges, then more insistent ones. The wake-up words on the settings page are worked into what it says. If nobody stops the alarm within 10 minutes (`RING_TIMEOUT_MIN`), it snoozes for 5 minutes and rings again, up to three times.
+
 ## Music and bedtime stories
 
 Tap the clock, then **MUSIC**, or just ask Clocky ("play rain sounds for 20 minutes", "play some relaxing music", "stop the music").
@@ -161,6 +165,10 @@ Tap the clock, then **MUSIC**, or just ask Clocky ("play rain sounds for 20 minu
 Ask Clocky for a **bedtime story** and it makes one up and reads it slowly, then stays quiet. Put the listeners' ages on the settings page ("Ages of the children who listen") so the stories suit them; without it they are written for about 10 to 14.
 
 The radio uses the [libhelix](https://github.com/pschatzmann/arduino-libhelix) MP3 decoder: `arduino-cli lib install --git-url https://github.com/pschatzmann/arduino-libhelix.git` (with `ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL=true`). Over USB serial, `music rain 20` / `music stop` test it.
+
+## Timers and reminders
+
+Ask Clocky: "set a timer for 10 minutes", "remind me in 20 minutes to take the pizza out", "remind me at 19:30 to pack my bag", "how long is left on my timer?", "cancel my timers". When one is due the clock chimes, shows it in big letters and Clocky says it out loud; the chime repeats every 20 seconds until you tap the screen or press the top button (or after two minutes). Up to six can be set, and they survive a restart. The alarm still wins if both are due at once. Over USB serial, `timer 0.5 test` sets a 30-second timer and `timer` lists them.
 
 ## Power saver
 

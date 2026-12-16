@@ -142,7 +142,7 @@ Preferences prefs;
 // position, with its two axes swapped when `swap` is set
 struct TouchCal { bool swap; float ax, bx, ay, by; };
 class BufStream;                 // collects a web reply in memory, defined with the voice assistant
-enum Screen { SCR_CLOCK, SCR_SET, SCR_RING, SCR_CAL, SCR_WIFI, SCR_SPLASH, SCR_ANSWER, SCR_MORE, SCR_MUSIC };
+enum Screen { SCR_CLOCK, SCR_SET, SCR_RING, SCR_CAL, SCR_WIFI, SCR_SPLASH, SCR_ANSWER, SCR_MORE, SCR_MUSIC, SCR_REMIND };
 Screen screen = SCR_CLOCK;
 
 int  alarmH = 7, alarmM = 0;
@@ -186,6 +186,7 @@ struct GlyphDef { const Prim* p; uint8_t n; };
 struct GlyphSet { int w, h; float r, gap; bool oct; uint8_t* mask[10]; };   // digit masks in one size
 struct Btn { int x, y, w, h; };                              // touch area
 struct DigitAnim { int8_t cur = -1, prev = -1; uint32_t t0 = 0; };   // a digit sliding to its new value
+struct Tune;                                                 // an alarm tune (below)
 enum Size { SMALL, MEDIUM };                                 // label text size
 
 const RGB WHITE  = {255, 255, 255};
@@ -555,7 +556,7 @@ void playTone(float freq, int ms, float vol) {
       float t = (float)(done + i) / total;
       float env = (t < 0.03f) ? t / 0.03f : 1.0f - 0.6f * t;
       int16_t s = 0;
-      if (freq > 0) s = (int16_t)(((phase < 0.3f) ? 1.0f : -1.0f) * env * vol * 12000);
+      if (freq > 0) s = (int16_t)(sinf(phase * 2 * PI) * env * vol * 15000);
       phase += inc; if (phase >= 1) phase -= 1;
       abuf[i * 2] = s; abuf[i * 2 + 1] = s;
     }
@@ -601,14 +602,70 @@ volatile int musicKind = -1;               // the music playing (MUSIC_...), -1 
 volatile bool musicPause = false;          // Clocky is listening or talking: the music waits
 bool musicAmp = false;                     // the amplifier is on for the music
 
+// Soft bells for the alarm tunes: each note rings on and dies away while the next one
+// starts; long notes get a quiet note an octave below. Melodies play an octave lower
+// than written, which sounds warmer on the small speaker.
+struct Bell { float phase, inc, amp, decay; };
+Bell bells[6];
+int bellNext = 0;
+float bellTab[512];
+
+void bellStrike(float freq, float amp, float seconds) {
+  if (!bellTab[128]) for (int i = 0; i < 512; i++) bellTab[i] = sinf(i * 2 * PI / 512);
+  Bell& b = bells[bellNext++ % 6];
+  b.phase = 0; b.inc = freq * 512 / SR; b.amp = amp; b.decay = expf(-1.0f / (SR * seconds));
+}
+void bellsQuiet() { for (Bell& b : bells) b.amp = 0; }
+
+// plays `ms` of whatever is ringing; false as soon as `go` says stop
+bool bellRender(int ms, float vol, bool (*go)()) {
+  int total = SR * ms / 1000;
+  for (int done = 0; done < total; done += 256) {
+    int n = min(256, total - done);
+    for (int i = 0; i < n; i++) {
+      float v = 0;
+      for (Bell& b : bells) {
+        if (b.amp < 0.0005f) continue;
+        int k = (int)b.phase;
+        v += b.amp * (bellTab[k & 511] + 0.3f * b.amp * bellTab[(k * 2) & 511] + 0.08f * bellTab[(k * 3) & 511]);
+        b.phase += b.inc; if (b.phase >= 512 * 256) b.phase -= 512 * 256;
+        b.amp *= b.decay;
+      }
+      int16_t s = (int16_t)constrain(v * vol * 13000, -32000.0f, 32000.0f);
+      abuf[i * 2] = s; abuf[i * 2 + 1] = s;
+    }
+    i2s.write((uint8_t*)abuf, n * 4);
+    if (go && !go()) return false;
+  }
+  return true;
+}
+
+bool playBellTune(const Tune& tune, float vol, bool (*go)()) {
+  const int sixteenth = 120;                                         // ms
+  for (int i = 0; i < tune.count; i++) {
+    const Note& n = tune.notes[i];
+    if (n.freq > 0) {
+      bellStrike(n.freq / 2.0f, 1.0f, 0.9f);
+      if (n.len >= 4) bellStrike(n.freq / 4.0f, 0.35f, 1.6f);       // a soft low note under the long ones
+    }
+    if (!bellRender(n.len * sixteenth, vol, go)) return false;
+  }
+  return true;
+}
+
+int previewWhich = -1;
+bool previewGo() { return previewTune == previewWhich && !ringing; }
+bool ringGo() { return ringing && !ringMute; }
+
 void audioTask(void*) {
   for (;;) {
     if (previewTune >= 0 && !ringing) {                 // one round of a tune, picked on the MORE screen
       int which = previewTune;
       const Tune& tune = TUNES[which];
       digitalWrite(PIN_AMP_EN, LOW);
-      for (int i = 0; i < tune.count && previewTune == which && !ringing; i++)
-        playTone(tune.notes[i].freq, tune.notes[i].len * 110, 0.7f * volAlarm);
+      previewWhich = which;
+      if (playBellTune(tune, 0.7f * volAlarm, previewGo)) bellRender(700, 0.7f * volAlarm, previewGo);
+      bellsQuiet();
       if (previewTune == which) previewTune = -1;
       silence(40);
       if (!ringing) digitalWrite(PIN_AMP_EN, HIGH);
@@ -620,16 +677,12 @@ void audioTask(void*) {
       if (!ringing && musicKind < 0) digitalWrite(PIN_AMP_EN, HIGH);
     } else if (ringing) {
       digitalWrite(PIN_AMP_EN, LOW);
-      const int sixteenth = 110;                        // ms
       const Tune& tune = TUNES[alarmSound < TUNE_COUNT ? alarmSound : 0];
-      for (int i = 0; i < tune.count && ringing && !ringMute; i++) {
-        float ramp = 0.25f + (millis() - ringStartMs) / 30000.0f;   // louder over 30 s
-        float vol = min(1.0f, ramp) * volAlarm;
-        playTone(tune.notes[i].freq, tune.notes[i].len * sixteenth, vol);
-      }
+      float vol = min(1.0f, 0.25f + (millis() - ringStartMs) / 30000.0f) * volAlarm;   // louder over 30 s
+      if (playBellTune(tune, vol, ringGo)) bellRender(700, vol, ringGo);   // the last notes ring out
+      else bellsQuiet();                                            // stopped, or Clocky's turn to speak
       while (ringing && ringMute) vTaskDelay(pdMS_TO_TICKS(20));
-      if (ringing) silence(500);
-      else { silence(40); digitalWrite(PIN_AMP_EN, HIGH); }
+      if (!ringing) { bellsQuiet(); silence(40); digitalWrite(PIN_AMP_EN, HIGH); }
     } else if (musicKind >= 0 && !musicPause) {
       if (!musicAmp) { digitalWrite(PIN_AMP_EN, LOW); musicAmp = true; }
       musicBlock();
@@ -2630,12 +2683,17 @@ String azChatAnswer(const String& question) {
                "When the child asks for music or sounds, for example to relax or to fall asleep, answer with one short friendly sentence "
                "and put [PLAY x N] at the very end, where x is radio, lullaby, rain, ocean or noise (radio when they just say music) and N "
                "is the minutes they asked for, 30 if they did not say, at most 120. To stop the music, put [STOP MUSIC] at the end. "
+               "You can set timers and reminders on the clock. For a timer, or to be reminded in some minutes, put [TIMER N what] at "
+               "the very end, where N is the minutes (a decimal like 0.5 for 30 seconds) and what is a few words about it, or nothing. "
+               "To be reminded at a time of day, put [REMIND HH:MM what] with a 24-hour time. To cancel them all, put [CANCEL TIMERS]. "
+               "Say in one short sentence what you set. "
                "Keep everything suitable for " + storyAudience() + ". No lists, no emojis, no markdown. It is ";
   sys += when; sys += ".";
   if (wx.ok && wx.day == t.tm_yday) {
     sys += " Today's weather: "; sys += String(wx.tmin, 0); sys += " to "; sys += String(wx.tmax, 0);
     sys += " C, "; sys += wxHint(); sys += ".";
   }
+  sys += " Timers and reminders set now: "; sys += remList(); sys += ".";
   for (int withEffort = 1; withEffort >= 0; withEffort--) {         // older models refuse reasoning_effort: then without it
     String msgs = "\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sys) + "\"}";
     for (int i = 0; i < memCount; i++)                                // what was said before, oldest first
@@ -2926,9 +2984,10 @@ volatile bool azBusy = false;
 bool azTyped = false, azSpoken = false, azQuietFail = false;
 bool azBye = false;              // Clocky's last reply was a goodbye: the conversation is over
 bool azStory = false;            // ... was a bedtime story: told slowly, and no listening afterwards
+bool azCommand = false;          // ... set a timer or reminder, or started or stopped music: no listening afterwards
 
 void azWorker(void*) {
-  azSpoken = false; azBye = false; azStory = false;
+  azSpoken = false; azBye = false; azStory = false; azCommand = false;
   if (!azTyped) { askText = azTranscribe(); Serial.printf("Heard: %s\n", askText.c_str()); }
   if (!askText.length() && azQuietFail) answerText = "";            // heard nothing useful after an answer: just stop
   else {
@@ -2942,7 +3001,10 @@ void azWorker(void*) {
       int story = answerText.indexOf("[STORY]");                    // ... and a bedtime story
       azStory = story >= 0;
       if (azStory) answerText.remove(story, 7);
+      size_t before = answerText.length();
       musicFromReply(answerText);                                   // [PLAY rain 20] or [STOP MUSIC]
+      remFromReply(answerText);                                     // [TIMER 10 pizza], [REMIND 19:30 ...]
+      azCommand = answerText.length() != before;                    // something was taken out: it was an order
     }
     Serial.printf("Answer: %s%s\n", answerText.c_str(), azBye ? " (goodbye)" : "");
     azSpoken = azFetchSpeech(answerText, azStory);
@@ -2986,7 +3048,7 @@ void runAssistant(const char* typed, uint32_t fixedMs) {
     delete speech; speech = nullptr;
     typed = nullptr; fixedMs = 0;
     if (azBye) { memCount = 0; screen = SCR_CLOCK; return; }        // goodbye: back to the clock, and start fresh next time
-    if (azStory || pendingMusic >= 0) { screen = SCR_CLOCK; return; }   // after a story or with music: quiet, no listening
+    if (azStory || azCommand || pendingMusic >= 0) { screen = SCR_CLOCK; return; }   // after a story or an order: quiet, no listening
     if (how == 2) { handsFree = false; continue; }                  // finger still down: listen to the next question
     if (how == 0 && azSpoken && autoListen) { handsFree = true; continue; }   // listen for a reply
     break;
@@ -2996,6 +3058,118 @@ void runAssistant(const char* typed, uint32_t fixedMs) {
   shown.trim();
   if (how == 0 && shown.length() >= answerText.length() / 2) { screen = SCR_ANSWER; answerShownMs = millis(); }
   else screen = SCR_CLOCK;
+}
+
+// ---------------- Timers and reminders ----------------
+// Set by asking Clocky: "set a timer for 10 minutes", "remind me at 19:30 to pack my bag".
+// Its reply carries [TIMER 10 pizza] or [REMIND 19:30 pack my bag]; [CANCEL TIMERS] clears
+// them. When one is due the clock chimes, shows it and Clocky says it. Kept over a restart.
+struct Reminder { time_t at; bool timer; char text[96]; };
+const int REM_MAX = 6;
+Reminder rems[REM_MAX];
+int remCount = 0;
+Reminder remDue;                                                   // the one on the screen now
+uint32_t remShownMs = 0, remChimeMs = 0;
+
+void remSave() { prefs.putBytes("rems", rems, sizeof(Reminder) * remCount); prefs.putUChar("rem_n", remCount); }
+void remLoad() {
+  remCount = min((int)prefs.getUChar("rem_n", 0), REM_MAX);
+  if (remCount && prefs.getBytes("rems", rems, sizeof(Reminder) * remCount) != sizeof(Reminder) * remCount) remCount = 0;
+}
+
+void remAdd(time_t at, bool timer, const String& what) {
+  if (remCount == REM_MAX) { for (int i = 1; i < REM_MAX; i++) rems[i - 1] = rems[i]; remCount--; }   // the oldest goes
+  Reminder& r = rems[remCount++];
+  r.at = at; r.timer = timer;
+  strlcpy(r.text, what.c_str(), sizeof(r.text));
+  remSave();
+  Serial.printf("reminder: %s \"%s\" in %ld s\n", timer ? "timer" : "reminder", r.text, (long)(at - time(nullptr)));
+}
+
+// for Clocky's instructions: what is set now
+String remList() {
+  if (!remCount) return "none";
+  String s;
+  time_t now = time(nullptr);
+  for (int i = 0; i < remCount; i++) {
+    char b[160]; tm t; localtime_r(&rems[i].at, &t);
+    long left = max(0L, (long)(rems[i].at - now));
+    snprintf(b, sizeof(b), "%s%s \"%s\" at %02d:%02d (%ld min %ld s left)", i ? "; " : "", rems[i].timer ? "timer" : "reminder",
+             rems[i].text, t.tm_hour, t.tm_min, left / 60, left % 60);
+    s += b;
+  }
+  return s;
+}
+
+// [TIMER 10 pizza], [TIMER 0.5], [REMIND 19:30 pack my bag], [CANCEL TIMERS]: acted on and taken out of the text
+void remFromReply(String& text) {
+  time_t now = time(nullptr);
+  int i;
+  if ((i = text.indexOf("[CANCEL TIMERS]")) >= 0) { remCount = 0; remSave(); text.remove(i, 15); }
+  while ((i = text.indexOf("[TIMER")) >= 0 || (i = text.indexOf("[REMIND")) >= 0) {
+    bool timer = text.startsWith("[TIMER", i);
+    int j = text.indexOf(']', i); if (j < 0) j = text.length() - 1;
+    String cmd = text.substring(i + (timer ? 6 : 7), j); cmd.trim();
+    int sp = cmd.indexOf(' ');
+    String when = sp > 0 ? cmd.substring(0, sp) : cmd, what = sp > 0 ? cmd.substring(sp + 1) : String("");
+    what.trim();
+    if (timer) {
+      float minutes = when.toFloat();
+      if (minutes > 0) remAdd(now + (time_t)(minutes * 60 + 0.5f), true, what);
+    } else {
+      int colon = when.indexOf(':');
+      if (colon > 0) {
+        tm t; localtime_r(&now, &t);
+        t.tm_hour = when.substring(0, colon).toInt(); t.tm_min = when.substring(colon + 1).toInt(); t.tm_sec = 0; t.tm_isdst = -1;
+        time_t at = mktime(&t);
+        if (at <= now) { t.tm_mday++; t.tm_isdst = -1; at = mktime(&t); }   // that time has passed today: tomorrow
+        remAdd(at, false, what);
+      }
+    }
+    text.remove(i, j + 1 - i);
+  }
+  text.trim();
+}
+
+// the screen while one is due
+void drawRemind(uint32_t ms) {
+  const RGB bg = {0x14, 0x1B, 0x33}, ink = {0xFF, 0xF4, 0xD6}, soft = {0x9A, 0xA6, 0xC8};
+  fb.fillScreen(c888(bg));
+  float pulse = 0.5f + 0.5f * sinf(ms / 300.0f);
+  disc(160, 62, 30 + 6 * pulse, ORANGE, 60);
+  disc(160, 62, 30, ORANGE);
+  drawBell(160, 60, WHITE);
+  label(remDue.timer ? "TIME'S UP!" : "REMINDER", 160, 114, ORANGE, MEDIUM);
+  String what = toAscii(remDue.text); what.trim();
+  if (what.length()) bigText(what, 160, 152, &lgfx::fonts::FreeSansBold18pt7b, 1, 300, ink);
+  label("Tap or press the button", 160, 214, soft);
+}
+
+// says it out loud (the music waits meanwhile)
+void remSpeak() {
+  if (!audioOk || !azReady()) return;
+  String what = remDue.text;
+  String say = remDue.timer ? (what.length() ? String("Time's up! ") + what + "!" : String("Time's up!")) : String("Reminder: ") + what + ".";
+  if (isArabic(what)) say = remDue.timer ? String("\xD8\xA7\xD9\x84\xD9\x88\xD9\x82\xD8\xAA \xD8\xAE\xD9\x84\xD8\xB5! ") + what : what;   // "time is up!"
+  bool was = musicPause; musicPause = true;
+  if (azFetchSpeech(say)) speakWithFace(volVoice, false);
+  delete speech; speech = nullptr;
+  musicPause = was;
+}
+
+// every loop: is one due? Returns true when it just went off
+bool remCheck(time_t now, bool tOk, uint32_t ms) {
+  if (!tOk || !remCount || ringing) return false;
+  for (int i = 0; i < remCount; i++)
+    if (now >= rems[i].at) {
+      remDue = rems[i];
+      for (int k = i + 1; k < remCount; k++) rems[k - 1] = rems[k];
+      remCount--; remSave();
+      if (now - remDue.at > 600) return false;                     // missed by more than 10 minutes (switched off): skip it
+      screen = SCR_REMIND; remShownMs = ms; remChimeMs = 0;
+      return true;
+    }
+  return false;
 }
 
 // ---------------- Settings on the clock: theme, alarm sound, volumes ----------------
@@ -3052,13 +3226,53 @@ void drawMore() {
 }
 
 // ---------------- Alarm control ----------------
-// With the voice as alarm sound, Clocky's wake-up words are fetched when the
-// alarm starts and spoken every 15 seconds, between rounds of the tune.
+// With the voice as alarm sound, Clocky says something new every 15 seconds or so,
+// between rounds of the tune: first a cheerful good morning with the day and the
+// weather, then playful nudges, then more insistent (but kind). The wake-up words from
+// the settings page are worked in. If nobody stops the alarm within RING_TIMEOUT_MIN it
+// snoozes and rings again, up to three times.
 volatile bool wakeBusy = false, wakeReady = false;
 uint32_t lastWakeMs = 0;
+int wakeRound = 0, autoSnoozes = 0;
 
+String wakeMessage(int round) {
+  time_t now = time(nullptr); tm t; localtime_r(&now, &t);
+  char when[40]; strftime(when, sizeof(when), "%A %d %B, %H:%M", &t);
+  String info = String("It is ") + when + ".";
+  if (wx.ok && wx.day == t.tm_yday)
+    info += " Weather today: " + String(wx.tmin, 0) + " to " + String(wx.tmax, 0) + " C, " + wxHint() + ".";
+  info += " Timers and reminders: " + remList() + ".";
+  if (wakeWords.length()) info += " The parent's wake-up message, to work in using your own words: " + wakeWords;
+  String sys = "You are " + azName + ", the friendly voice of a bedside alarm clock, waking up " + storyAudience() + ". "
+               "Write only what you say out loud: one to three short sentences, no emojis, no lists. Use the language of the "
+               "parent's message, English if there is none. Never mention how many times you have called. ";
+  sys += round == 0 ? "This is the first call: a cheerful good morning that mentions the day, the weather and one fun or useful thing about today."
+       : round < 3  ? "They are still in bed: a playful, encouraging nudge to get up, different from what you said before."
+                    : "They are still not up: be more insistent but kind, say the time, and give a funny reason to get up right now.";
+  String body = "{\"model\":\"" + jsonEscape(azChat) + "\",\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sys) +
+                "\"},{\"role\":\"user\",\"content\":\"" + jsonEscape(info) +
+                "\"}],\"max_completion_tokens\":500,\"reasoning_effort\":\"low\"}";
+  String reply;
+  if (azPost("wake", "/openai/v1/chat/completions", "application/json", (uint8_t*)body.c_str(), body.length(), &reply, nullptr) == 200) {
+    String say = jsonString(reply, "content");
+    say.trim();
+    if (say.length()) return say;
+  }
+  return wakeWords.length() ? wakeWords : String("Good morning! Time to wake up!");
+}
+
+// makes the next message while the alarm rings; the loop plays it and asks for another
 void wakeWorker(void*) {
-  wakeReady = azFetchSpeech(wakeWords);
+  int fails = 0;
+  while (ringing && fails < 3) {
+    if (!wakeReady) {
+      String say = wakeMessage(wakeRound++);
+      Serial.printf("Wake: %s\n", say.c_str());
+      if (ringing) wakeReady = azFetchSpeech(say);
+      if (!wakeReady) { fails++; vTaskDelay(pdMS_TO_TICKS(3000)); }
+    }
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
   wakeBusy = false;
   vTaskDelete(nullptr);
 }
@@ -3068,7 +3282,8 @@ void startRinging() {
   screen = SCR_RING;
   ringStartMs = millis();
   ringMute = false; wakeReady = false; lastWakeMs = 0;
-  if (alarmSound == SOUND_VOICE && azReady() && wakeWords.length() && !wakeBusy) {
+  wakeRound = autoSnoozes ? 3 : 0;                                  // rung before and still asleep: straight to insistent
+  if (alarmSound == SOUND_VOICE && azReady() && !wakeBusy) {
     wakeBusy = true;
     xTaskCreatePinnedToCore(wakeWorker, "wake", 16384, nullptr, 1, nullptr, 0);
   }
@@ -3179,6 +3394,11 @@ void handleCommand(char* line) {
       if (a.startsWith(MUSIC_WORDS[k])) { int sp = a.indexOf(' '); musicStart(k, sp > 0 ? a.substring(sp + 1).toInt() : 30); }
     Serial.printf("music: %s, %d min left, radio decoded %.1f s, free PSRAM %u KB\n", musicKind >= 0 ? MUSIC_NAMES[musicKind] : "off",
                   musicMinutesLeft(), radioHead / (float)SR, (unsigned)(ESP.getFreePsram() / 1024));
+  }
+  else if (!strcmp(line, "wake")) { Serial.print("wake: "); Serial.println(wakeMessage(arg ? atoi(arg) : 0)); }   // what Clocky would say
+  else if (!strcmp(line, "timer")) {                               // timer [minutes [what]]: set one, or list them
+    if (arg) { const char* w = strchr(arg, ' '); remAdd(time(nullptr) + (time_t)(atof(arg) * 60 + 0.5f), true, w ? String(w + 1) : String("")); }
+    Serial.printf("timers: %s\n", remList().c_str());
   }
   else if (!strcmp(line, "psave")) {                               // psave [0|1]: the power saver, and is Wi-Fi on?
     if (arg) { powerSave = atoi(arg) != 0; prefs.putBool("p_save", powerSave); }
@@ -3313,6 +3533,7 @@ void setup() {
   azVoiceAr = prefs.getString("az_voice_ar", AZURE_VOICE_AR);
   radioUrl = prefs.getString("radio", RADIO_URL);
   listenerAges = prefs.getString("ages", "");
+  remLoad();
   volVoice = prefs.getFloat("vol_v", VOLUME_MAX); volAlarm = prefs.getFloat("vol_a", VOLUME_MAX);
   // "theme2" since the list shrank to two; an old choice of Pixel jump (then number 5) is kept
   themeIdx = prefs.isKey("theme2") ? prefs.getUChar("theme2", 0) : (prefs.getUChar("theme", 0) == 5 ? THEME_PIXEL : 0);
@@ -3380,7 +3601,7 @@ void loop() {
   if (tOk && screen != SCR_RING) {
     int key = t.tm_yday * 1440 + t.tm_hour * 60 + t.tm_min;
     bool today = (alarmDays >> t.tm_wday) & 1;
-    bool idle = screen == SCR_CLOCK || screen == SCR_SPLASH || (screen == SCR_WIFI && !portal);
+    bool idle = screen == SCR_CLOCK || screen == SCR_SPLASH || screen == SCR_REMIND || (screen == SCR_WIFI && !portal);
     if (alarmOn && today && t.tm_hour == alarmH && t.tm_min == alarmM && key != lastTriggerKey && idle) {
       lastTriggerKey = key; snoozeUntil = 0;
       if (isWeekend(t.tm_wday)) { alarmDays &= ~(1 << t.tm_wday); saveAlarm(); }   // weekend days ring once
@@ -3396,6 +3617,9 @@ void loop() {
   if (powerSave && WiFi.getMode() != WIFI_OFF && !netBusy && !ringing && dateKnown && ms - netUseMs > 30000) {
     WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
   }
+
+  // ---- timers and reminders ----
+  if (screen != SCR_RING) remCheck(now, tOk, ms);
 
   // ---- brightness ----
   int bright = powerSave ? BRIGHT_SAVE : BRIGHT_DAY;
@@ -3492,19 +3716,24 @@ void loop() {
     }
 
     case SCR_RING: {
-      if (wakeReady && !wakeBusy && speech && (!lastWakeMs || ms - lastWakeMs > 15000)) {   // Clocky's turn
+      if (wakeReady && speech && (!lastWakeMs || ms - lastWakeMs > 15000)) {   // Clocky's turn
         ringMute = true;
         delay(250);                                                   // let the current note end
         speakWithFace(volAlarm, false);                               // a touch cuts it short; the tap is then handled below
         ringMute = false;
         lastWakeMs = millis();
+        wakeReady = false;                                            // the worker makes the next one
         break;
       }
       float p = (sinf(ms / 180.0f) + 1) * 0.5f;                         // LED pulse
       rgbLedWrite(PIN_RGB, 255 * p, 120 * p, 0);
-      if (tap && hit(B_SNOOZE, tx, ty)) stopRinging(true);
-      else if (shortPress || longPress || tap) stopRinging(false);      // the top button, STOP, or a tap anywhere else
-      else if (ms - ringStartMs > RING_TIMEOUT_MIN * 60000UL) stopRinging(false);
+      if (tap && hit(B_SNOOZE, tx, ty)) { stopRinging(true); autoSnoozes = 0; }
+      else if (shortPress || longPress || tap) { stopRinging(false); autoSnoozes = 0; }   // the top button, STOP, or a tap anywhere else
+      else if (ms - ringStartMs > RING_TIMEOUT_MIN * 60000UL) {     // nobody came: snooze and ring again, three times
+        bool again = autoSnoozes < 3;
+        stopRinging(again);
+        autoSnoozes = again ? autoSnoozes + 1 : 0;
+      }
       frameMs = 40;
       break;
     }
@@ -3526,6 +3755,21 @@ void loop() {
       break;
     }
 
+    case SCR_REMIND: {
+      if (!remChimeMs || ms - remChimeMs > 20000) {                   // chime now and every 20 s; Clocky says it once
+        bool first = !remChimeMs;
+        remChimeMs = ms;
+        drawRemind(ms); fb.pushSprite(0, 0);
+        bool was = musicPause; musicPause = true;
+        for (int k = 0; k < 3; k++) { beep(k == 1 ? 2000 : 1600); delay(260); }
+        musicPause = was;
+        if (first) remSpeak();
+        lastInputMs = millis();
+      }
+      if (tap || shortPress || ms - remShownMs > 120000) { screen = SCR_CLOCK; beep(1300); }
+      frameMs = 100;
+      break;
+    }
     case SCR_MUSIC: {
       if (tap) {
         for (int k = 0; k < MUSIC_KINDS; k++)
@@ -3628,6 +3872,7 @@ void loop() {
     else if (screen == SCR_ANSWER) drawAnswer();
     else if (screen == SCR_MORE) drawMore();
     else if (screen == SCR_MUSIC) drawMusic();
+    else if (screen == SCR_REMIND) drawRemind(ms);
     else                         drawRing(tOk ? &t : nullptr, ms);
     uint32_t pushUs = micros();
     fb.pushSprite(0, 0);
