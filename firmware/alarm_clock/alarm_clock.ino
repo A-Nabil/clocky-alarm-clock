@@ -950,6 +950,7 @@ void rbTask(void*) {
       }
     }
   }
+  rbActive = false;                                                 // radioTask must not read rbUrl while it changes; a failed search leaves the usual station
   if (found) { rbUrl = url; rbName = name; rbActive = true; Serial.printf("radio search \"%s\": %s\n", rbQuery, name); }
   else Serial.printf("radio search \"%s\": nothing found, the usual station instead\n", rbQuery);
   radioGen++; ringFlush = true;
@@ -962,7 +963,7 @@ void rbSearch(const char* q, int minutes) {
   if (rbBusy) return;
   rbBusy = true; rbWanted = true; rbMinutes = minutes;
   snprintf(rbQuery, sizeof(rbQuery), "%s", q);
-  xTaskCreatePinnedToCore(rbTask, "rbsearch", 12288, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(rbTask, "rbsearch", 16384, nullptr, 1, nullptr, 0);
 }
 
 // ---- the radio: a task reads the stream and decodes it into a ring buffer, 16 kHz mono ----

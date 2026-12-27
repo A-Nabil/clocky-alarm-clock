@@ -65,7 +65,7 @@ inline PlayCmd parsePlayCmd(const char* text) {
       if (hit) continue;
       int s = stationFind(w);
       if (s >= 0) { c.kind = MUSIC_RADIO; c.station = s; kindSet = true; continue; }
-      static const char* const FILLER = "some the a an me my please music radio station stations on to for of and play listen put";
+      static const char* const FILLER = "some the a an me my please music radio station stations on to for of and play listen put minute minutes min mins hour hours hr hrs second seconds sec secs";
       if (!wordInList(FILLER, w) && strlen(w) > 1 && strlen(c.query) + strlen(w) + 2 < sizeof(c.query)) {
         if (c.query[0]) strcat(c.query, " ");
         strcat(c.query, w);
@@ -132,8 +132,9 @@ inline bool jsonStr(const char* o, const char* e, const char* key, char* out, si
   if (p + pl > e) return false;
   p += pl;
   size_t n = 0;
-  for (; p < e && *p != '"' && n + 1 < cap; p++) {
+  for (; p < e && *p != '"'; p++) {
     if (*p == '\\' && p + 1 < e) p++;
+    if (n + 1 >= cap) { out[n] = 0; return false; }                  // too long: a cut-off address would be a dead one
     out[n++] = *p;
   }
   out[n] = 0;

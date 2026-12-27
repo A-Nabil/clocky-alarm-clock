@@ -98,6 +98,10 @@ int main() {
   CHECK(rbParseFirst(js, url, sizeof(url), nm, sizeof(nm)) && !strcmp(url, "https://s.example/live?a=1") && !strcmp(nm, "Rock \"FM\""), "first MP3 station, escapes handled");
   CHECK(!rbParseFirst("[]", url, sizeof(url), nm, sizeof(nm)) && !rbParseFirst("[{\"codec\":\"MP3\",\"url_resolved\":\"ftp://x\"}]", url, sizeof(url), nm, sizeof(nm)), "empty or non-http result");
 
+  c = parsePlayCmd("radio 20 minutes"); CHECK(!c.query[0] && c.minutes == 20, "duration words are not a search query");
+  c = parsePlayCmd("radio for an hour"); CHECK(!c.query[0], "hour is not a search query");
+  CHECK(!rbParseFirst("[{\"codec\":\"MP3\",\"url_resolved\":\"http://aaaaaaaaaaaa\"}]", url, 10, nm, sizeof(nm)), "too long address is rejected");
+
   printf("%d/%d passed\n", runs - fails, runs);
   return fails ? 1 : 0;
 }
