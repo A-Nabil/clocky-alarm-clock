@@ -78,6 +78,8 @@ using namespace libhelix;
 #include "character.h"           // optional pictures, made by tools/make_character.py
 #define HAS_CHARACTER 1
 #endif
+#include "alarm_logic.h"         // the "should it ring now?" decision, unit-tested on a PC
+#include "watchdog.h"
 
 // ---------------- Board pins (LCDWIKI ES3C28P) ----------------
 #define PIN_LCD_SCLK 12
@@ -149,7 +151,8 @@ int  alarmH = 7, alarmM = 0;
 bool alarmOn = true;
 uint8_t alarmDays = 0x3E;        // bit 0 = Sunday ... bit 6 = Saturday; default Monday-Friday
 time_t snoozeUntil = 0;
-int  lastTriggerKey = -1;
+int  lastTriggerKey = -1;        // which alarm occurrence rang last (alarm_logic.h), -1 = none
+time_t alarmArmedAt = 0;         // the alarm was last edited at this time
 uint32_t ringStartMs = 0;
 uint32_t boostUntilMs = 0;
 uint32_t lastInputMs = 0;
@@ -874,15 +877,15 @@ void netWake() {
 // waits up to `timeout` ms for Wi-Fi; true when connected
 bool netWait(uint32_t timeout = 10000) {
   netWake();
-  for (uint32_t t0 = millis(); !netUp() && millis() - t0 < timeout;) delay(50);
+  for (uint32_t t0 = millis(); !netUp() && millis() - t0 < timeout;) { delay(50); netWake(); }   // netWake: Wi-Fi may have been switched off meanwhile
   netUseMs = millis();
   return netUp();
 }
 
 // put at the top of anything that talks to the network: keeps Wi-Fi on until it is done
 struct NetUse {
-  NetUse() { netBusy++; netWait(); }
-  ~NetUse() { netBusy--; netUseMs = millis(); }
+  NetUse() { __atomic_fetch_add(&netBusy, 1, __ATOMIC_SEQ_CST); netWait(); }   // atomic: several tasks use the network
+  ~NetUse() { __atomic_fetch_sub(&netBusy, 1, __ATOMIC_SEQ_CST); netUseMs = millis(); }
 };
 
 // ---------------- Music: radio, lullabies and soothing sounds, with a sleep timer ----------------
@@ -1151,6 +1154,11 @@ void drawMusic() {
   label("DONE", B_MUSIC_DONE.x + B_MUSIC_DONE.w / 2, B_MUSIC_DONE.y + 20, WHITE);
 }
 
+// Runs in its own task (wxWorker), never on loop(): the Wi-Fi wait and the request can take 16 s.
+// The task only writes wxNew; loop() copies it into `wx` once wxDone is set, so `wx` is never torn.
+Weather wxNew = {false, -1, 0, 0, 0, 0};
+volatile bool wxBusy = false, wxDone = false;
+volatile int wxYday = 0;
 bool fetchWeather(int yday) {
   NetUse use;
   HTTPClient http;
@@ -1167,9 +1175,15 @@ bool fetchWeather(int yday) {
   float code = jsonNum(body, d, "weather_code"), hi = jsonNum(body, d, "temperature_2m_max"),
         lo = jsonNum(body, d, "temperature_2m_min"), rain = jsonNum(body, d, "precipitation_probability_max");
   if (isnan(code) || isnan(hi) || isnan(lo)) return false;
-  wx = {true, yday, (int)code, lo, hi, isnan(rain) ? 0 : (int)rain};
-  Serial.printf("Weather: code %d, %.1f to %.1f C, rain %d%%\n", wx.code, wx.tmin, wx.tmax, wx.rain);
+  wxNew = {true, yday, (int)code, lo, hi, isnan(rain) ? 0 : (int)rain};
+  Serial.printf("Weather: code %d, %.1f to %.1f C, rain %d%%\n", wxNew.code, wxNew.tmin, wxNew.tmax, wxNew.rain);
   return true;
+}
+
+void wxWorker(void*) {
+  if (fetchWeather(wxYday)) wxDone = true;
+  wxBusy = false;
+  vTaskDelete(nullptr);
 }
 
 // WMO weather code -> one of the WX_ kinds
@@ -2771,6 +2785,7 @@ void drawWrapped(const String& text, int x, int y, int maxW, int maxLines, RGB c
 enum { FACE_LISTEN, FACE_THINK, FACE_TALK };
 
 void drawFace(int mode, float level, uint32_t ms) {
+  if (xTaskGetCurrentTaskHandle() == clkLoopTask) wdtFeed();      // listening, thinking and talking draw this: loop() is alive
   const Theme& th = THEMES[themeIdx];
   const RGB glow = th.face;
   fb.fillScreen(c888(th.bg));
@@ -2800,7 +2815,17 @@ void drawAnswer() {
 BufStream* speech = nullptr;
 int speechRate = 16000;
 
+SemaphoreHandle_t speechMux = nullptr;                              // one fetch at a time: they all fill `speech`
+bool azFetchSpeechLocked(const String& text, bool story);
 bool azFetchSpeech(const String& text, bool story = false) {
+  if (!speechMux) return azFetchSpeechLocked(text, story);
+  xSemaphoreTake(speechMux, portMAX_DELAY);
+  bool ok = azFetchSpeechLocked(text, story);
+  xSemaphoreGive(speechMux);
+  return ok;
+}
+
+bool azFetchSpeechLocked(const String& text, bool story) {
   NetUse use;
   if (!audioOk) return false;
   delete speech;
@@ -2856,6 +2881,7 @@ int speakWithFace(float volume, bool face) {
   Serial.printf("Speaking %u bytes\n", (unsigned)speech->len);
   digitalWrite(PIN_AMP_EN, LOW);
   for (int done = 0, block = 0; done < total; block++) {
+    wdtFeed();                                                      // playing can take a minute: still alive
     int m = min(256, total - done), loud = 0;
     for (int i = 0; i < m; i++) {
       float pos = (done + i) * step;
@@ -3145,14 +3171,35 @@ void drawRemind(uint32_t ms) {
   label("Tap or press the button", 160, 214, soft);
 }
 
-// says it out loud (the music waits meanwhile)
+// says it out loud (the music waits meanwhile). The speech is fetched by a task (the request can take
+// 30 s), and loop() plays it once it is ready, so the clock keeps running meanwhile.
+String remSpeakText;
+volatile bool remSpeakBusy = false, remSpeakReady = false;
+
+void remSpeakWorker(void*) {
+  bool ok = false;
+  if (!ringing && screen == SCR_REMIND) ok = azFetchSpeech(remSpeakText);   // not worth it any more when the alarm took over
+  remSpeakReady = ok;
+  remSpeakBusy = false;
+  vTaskDelete(nullptr);
+}
+
 void remSpeak() {
-  if (!audioOk || !azReady()) return;
+  if (!audioOk || !azReady() || remSpeakBusy || ringing) return;
   String what = remDue.text;
   String say = remDue.timer ? (what.length() ? String("Time's up! ") + what + "!" : String("Time's up!")) : String("Reminder: ") + what + ".";
   if (isArabic(what)) say = remDue.timer ? String("\xD8\xA7\xD9\x84\xD9\x88\xD9\x82\xD8\xAA \xD8\xAE\xD9\x84\xD8\xB5! ") + what : what;   // "time is up!"
+  remSpeakText = say; remSpeakReady = false; remSpeakBusy = true;
+  if (xTaskCreatePinnedToCore(remSpeakWorker, "remspeak", 12288, nullptr, 1, nullptr, 0) != pdPASS) remSpeakBusy = false;
+}
+
+// every loop on the reminder screen: plays the speech when the task has fetched it
+void remSpeakPlay() {
+  if (!remSpeakReady || ringing) return;
+  remSpeakReady = false;
+  if (!speech || screen != SCR_REMIND) return;
   bool was = musicPause; musicPause = true;
-  if (azFetchSpeech(say)) speakWithFace(volVoice, false);
+  speakWithFace(volVoice, false);
   delete speech; speech = nullptr;
   musicPause = was;
 }
@@ -3277,8 +3324,19 @@ void wakeWorker(void*) {
   vTaskDelete(nullptr);
 }
 
+void stopPortal();
+void stopSettings();
 void startRinging() {
   musicStop();
+  pendingMusic = MUSIC_OFF;                                         // music Clocky was going to start after speaking
+  previewTune = -1;
+  remSpeakReady = false;
+  // the alarm can start on any screen: tidy up what that screen had going
+  if (screen == SCR_SET) { clockEdited = false; saveAlarm(); }      // keep the alarm edits, drop the unfinished clock edit
+  else if (screen == SCR_MORE) saveMore();
+  if (portal) { stopPortal(); wifiConnect(); }                      // the Wi-Fi setup page and the settings page close
+  if (settingsOn) stopSettings();
+  if (screen == SCR_CAL) calStep = 0;
   screen = SCR_RING;
   ringStartMs = millis();
   ringMute = false; wakeReady = false; lastWakeMs = 0;
@@ -3316,6 +3374,7 @@ void closeSet() {
     t.tm_hour = clockH; t.tm_min = clockM; t.tm_sec = 0; t.tm_isdst = -1;
     setClock(mktime(&t), keepDate);
   }
+  alarmArmedAt = time(nullptr);                                     // an alarm time that is already past (just edited) does not ring
   screen = SCR_CLOCK;
 }
 
@@ -3359,7 +3418,7 @@ void handleCommand(char* line) {
   else if (!strcmp(line, "night") && arg) { forceNight = !strcmp(arg, "auto") ? -1 : atoi(arg); Serial.println("ok"); }
   else if (!strcmp(line, "alarm") && arg) {
     int h, m;
-    if (sscanf(arg, "%d %d", &h, &m) == 2) { alarmH = h % 24; alarmM = m % 60; alarmOn = true; saveAlarm(); lastTriggerKey = -1; }
+    if (sscanf(arg, "%d %d", &h, &m) == 2) { alarmH = h % 24; alarmM = m % 60; alarmOn = true; saveAlarm(); lastTriggerKey = -1; alarmArmedAt = time(nullptr); }
     Serial.println("ok");
   }
   else if (!strcmp(line, "days") && arg) { alarmDays = atoi(arg) & 0x7F; saveAlarm(); Serial.println("ok"); }
@@ -3463,6 +3522,12 @@ void pollSerial() {
 // ---------------- Setup ----------------
 void setup() {
   Serial.begin(115200);
+  clkLoopTask = xTaskGetCurrentTaskHandle();
+  speechMux = xSemaphoreCreateMutex();
+  if (esp_reset_reason() != ESP_RST_POWERON && rtcMagic == ALARM_RTC_MAGIC) {   // a restart, not a power cut: remember what already rang
+    lastTriggerKey = rtcLastKey; snoozeUntil = (time_t)rtcSnoozeUntil;
+  }
+  rtcMagic = ALARM_RTC_MAGIC;
 
   pinMode(PIN_AMP_EN, OUTPUT); digitalWrite(PIN_AMP_EN, HIGH);   // amp off
   if (PIN_BTN_GND >= 0) { pinMode(PIN_BTN_GND, OUTPUT); digitalWrite(PIN_BTN_GND, LOW); }
@@ -3548,6 +3613,8 @@ void setup() {
   if (wifiSsid.length()) { screen = SCR_SPLASH; splashStartMs = millis(); }
 
   beep(1200);
+  wdtFeed(); wdtOn = true;
+  xTaskCreatePinnedToCore(wdtTask, "wdt", 3072, nullptr, 3, nullptr, 0);
 }
 
 // ---------------- Loop ----------------
@@ -3555,7 +3622,9 @@ void loop() {
   pollSerial();
   if (portal) dns.processNextRequest();
   if (portal || settingsOn) web.handleClient();
+  wdtFeed();
   uint32_t ms = millis();
+  if (wxDone) { wx = wxNew; wxDone = false; }                        // a finished weather fetch, copied in on this task
   time_t now = time(nullptr);
   bool tOk = timeValid(now);
   tm t; localtime_r(&now, &t);
@@ -3598,17 +3667,20 @@ void loop() {
   if (touch || btn) lastInputMs = ms;
 
   // ---- alarm trigger ----
-  if (tOk && screen != SCR_RING) {
-    int key = t.tm_yday * 1440 + t.tm_hour * 60 + t.tm_min;
-    bool today = (alarmDays >> t.tm_wday) & 1;
-    bool idle = screen == SCR_CLOCK || screen == SCR_SPLASH || screen == SCR_REMIND || (screen == SCR_WIFI && !portal);
-    if (alarmOn && today && t.tm_hour == alarmH && t.tm_min == alarmM && key != lastTriggerKey && idle) {
-      lastTriggerKey = key; snoozeUntil = 0;
-      if (isWeekend(t.tm_wday)) { alarmDays &= ~(1 << t.tm_wday); saveAlarm(); }   // weekend days ring once
+  // From every screen (not only the idle ones), and catching up when loop() was busy or blocked
+  // through the alarm minute: see alarm_logic.h
+  {
+    AlarmCtx ac = {tOk, screen == SCR_RING, alarmOn, alarmDays, alarmH, alarmM, now, t.tm_wday, t.tm_hour, t.tm_min,
+                   lastTriggerKey, snoozeUntil, alarmArmedAt};
+    AlarmDecision ad = alarmDecide(ac);
+    if (ad.action == ALARM_RING) {
+      lastTriggerKey = ad.key; snoozeUntil = 0;
+      if (alarmIsWeekend(ad.alarmWday)) { alarmDays &= ~(1 << ad.alarmWday); saveAlarm(); }   // weekend days ring once
       startRinging();
-    } else if (snoozeUntil && now >= snoozeUntil) {
+    } else if (ad.action == ALARM_RING_SNOOZE) {
       snoozeUntil = 0; startRinging();
     }
+    rtcLastKey = lastTriggerKey; rtcSnoozeUntil = (int32_t)snoozeUntil;   // kept over a watchdog restart
   }
 
   // ---- power saver: Wi-Fi off when nothing has used it for 30 s (once the time is known) ----
@@ -3668,10 +3740,11 @@ void loop() {
       }
 #endif
       // weather: once a day, right after the date changes or the clock starts; a failed try waits 10 minutes
-      if (tOk && dateKnown && (WiFi.status() == WL_CONNECTED || (powerSave && wifiSsid.length())) && wx.day != t.tm_yday &&
+      if (tOk && dateKnown && !wxBusy && (WiFi.status() == WL_CONNECTED || (powerSave && wifiSsid.length())) && wx.day != t.tm_yday &&
           (!wxTryMs || ms - wxTryMs > 600000)) {
         wxTryMs = ms | 1;
-        fetchWeather(t.tm_yday);
+        wxYday = t.tm_yday; wxBusy = true;                        // in a task: loop() must not wait for Wi-Fi or the web
+        if (xTaskCreatePinnedToCore(wxWorker, "weather", 8192, nullptr, 1, nullptr, 0) != pdPASS) wxBusy = false;
       }
       // redraw only as often as something on the face moves (a new second always redraws, below)
       bool sleeping = night && ms > boostUntilMs;
@@ -3727,8 +3800,9 @@ void loop() {
       }
       float p = (sinf(ms / 180.0f) + 1) * 0.5f;                         // LED pulse
       rgbLedWrite(PIN_RGB, 255 * p, 120 * p, 0);
-      if (tap && hit(B_SNOOZE, tx, ty)) { stopRinging(true); autoSnoozes = 0; }
-      else if (shortPress || longPress || tap) { stopRinging(false); autoSnoozes = 0; }   // the top button, STOP, or a tap anywhere else
+      bool ringTouchOk = ms - ringStartMs > 800;                        // a finger already on the screen (e.g. on the settings) must not dismiss it
+      if (tap && ringTouchOk && hit(B_SNOOZE, tx, ty)) { stopRinging(true); autoSnoozes = 0; }
+      else if (ringTouchOk && (shortPress || longPress || tap)) { stopRinging(false); autoSnoozes = 0; }   // the top button, STOP, or a tap anywhere else
       else if (ms - ringStartMs > RING_TIMEOUT_MIN * 60000UL) {     // nobody came: snooze and ring again, three times
         bool again = autoSnoozes < 3;
         stopRinging(again);
@@ -3766,6 +3840,7 @@ void loop() {
         if (first) remSpeak();
         lastInputMs = millis();
       }
+      remSpeakPlay();
       if (tap || shortPress || ms - remShownMs > 120000) { screen = SCR_CLOCK; beep(1300); }
       frameMs = 100;
       break;
