@@ -3178,7 +3178,10 @@ volatile bool remSpeakBusy = false, remSpeakReady = false;
 
 void remSpeakWorker(void*) {
   bool ok = false;
-  if (!ringing && screen == SCR_REMIND) ok = azFetchSpeech(remSpeakText);   // not worth it any more when the alarm took over
+  if (speechMux) xSemaphoreTake(speechMux, portMAX_DELAY);
+  if (!ringing && screen == SCR_REMIND) ok = azFetchSpeechLocked(remSpeakText, false);   // not worth it any more when the alarm took over (checked after the wait: the alarm's own speech may have held the lock)
+  if (ok && (ringing || screen != SCR_REMIND)) { delete speech; speech = nullptr; ok = false; }   // nobody will play it
+  if (speechMux) xSemaphoreGive(speechMux);
   remSpeakReady = ok;
   remSpeakBusy = false;
   vTaskDelete(nullptr);
@@ -3768,17 +3771,17 @@ void loop() {
         if (hit(B_MUP, tx, ty)) { m = (m + 1) % 60; changed = true; }
         if (hit(B_MDN, tx, ty)) { m = (m + 59) % 60; changed = true; }
       }
-      if (changed) { if (setTab == 1) clockEdited = true; if (tap) beep(1800); }
+      if (changed) { if (setTab == 1) clockEdited = true; else alarmArmedAt = time(nullptr); if (tap) beep(1800); }   // an edit in progress must not ring at once
       if (tap && hit(B_TAB_A, tx, ty)) { setTab = 0; beep(); }
       if (tap && hit(B_TAB_C, tx, ty)) { setTab = 1; beep(); }
       if (touch && heldMs > 6000 && ty < 30) { startCal(); beep(700); break; }   // long hold on the red bar: recalibrate touch
       if (tap && hit(B_TAB_W, tx, ty)) { closeSet(); screen = SCR_WIFI; beep(); break; }
       if (tap && hit(B_TAB_M, tx, ty)) { closeSet(); screen = SCR_MORE; beep(); break; }
       if (tap && hit(B_TAB_U, tx, ty)) { closeSet(); screen = SCR_MUSIC; lastInputMs = ms; beep(); break; }
-      if (tap && setTab == 0 && hit(B_TOG, tx, ty)) { alarmOn = !alarmOn; beep(); }
+      if (tap && setTab == 0 && hit(B_TOG, tx, ty)) { alarmOn = !alarmOn; alarmArmedAt = time(nullptr); beep(); }
       if (tap && hit(B_DAYS, tx, ty)) {
         int wd = ((tx - B_DAYS.x) / 42 + 1) % 7;
-        if (setTab == 0) alarmDays ^= 1 << wd;
+        if (setTab == 0) { alarmDays ^= 1 << wd; alarmArmedAt = time(nullptr); }
         else { clockWd = wd; clockEdited = true; }
         beep(1700);
       }
