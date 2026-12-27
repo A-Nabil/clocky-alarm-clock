@@ -71,7 +71,9 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 #include <ESP_I2S.h>             // after LovyanGFX: both define i2s_port_t
-#include <MP3DecoderHelix.h>     // libhelix: decodes the radio
+#include <MP3DecoderHelix.h>     // libhelix: decodes the radio and the files on the card
+#include <SD_MMC.h>               // TF card slot of the board
+#include <FFat.h>                 // or the FAT part of the flash (partition scheme app3M_fat9M_16MB)
 using namespace libhelix;
 #include "config.h"
 #if __has_include("character.h")
@@ -80,6 +82,7 @@ using namespace libhelix;
 #endif
 #include "alarm_logic.h"         // the "should it ring now?" decision, unit-tested on a PC
 #include "watchdog.h"
+#include "music_logic.h"         // music kinds, stations (stations.h), [PLAY] parsing, playlist: unit-tested on a PC
 
 // ---------------- Board pins (LCDWIKI ES3C28P) ----------------
 #define PIN_LCD_SCLK 12
@@ -892,20 +895,75 @@ struct NetUse {
 // Started from the MUSIC tab or by asking Clocky ("play rain sounds for 20 minutes"). The
 // radio streams MP3 (decoded by libhelix); the other sounds are made here, so they work
 // without Wi-Fi. The last minute fades out. The lullabies are traditional melodies.
-enum { MUSIC_OFF = -1, MUSIC_RADIO, MUSIC_LULLABY, MUSIC_RAIN, MUSIC_OCEAN, MUSIC_NOISE, MUSIC_KINDS };
-static const char* const MUSIC_NAMES[MUSIC_KINDS] = {"Radio", "Lullaby", "Rain", "Ocean", "Noise"};
-static const char* const MUSIC_WORDS[MUSIC_KINDS] = {"radio", "lullaby", "rain", "ocean", "noise"};   // what Clocky asks for
+// The radio has a list of stations (stations.h, "play jazz"); "Card" plays the .mp3 files in /music on the
+// TF card (or, without a card, in the flash's FAT partition), next / previous / shuffle.
+// Both go through the same decoder and ring buffer. (The kinds, MUSIC_NAMES and MUSIC_WORDS are in music_logic.h.)
 volatile uint32_t musicEndMs = 0;
-volatile int pendingMusic = MUSIC_OFF, pendingMinutes = 30;        // asked for in Clocky's reply: starts after it speaks
-String radioUrl = RADIO_URL;
+volatile int pendingMusic = MUSIC_OFF;                              // asked for in Clocky's reply: starts after it speaks
+PlayCmd pendingCmd = {MUSIC_RADIO, -2, 0, PLAY_NONE, false};
+String radioUrl = RADIO_URL;                                        // the station from the settings page
+volatile int radioStation = -1;                                     // index in STATIONS, -1 = radioUrl (the default)
+volatile uint32_t radioGen = 0;                                     // changes when another station is picked: the radio task reconnects
+volatile bool ringFlush = false;                                    // the audio task drops what is buffered (a skipped track, a new station)
+volatile int rbStartMinutes = 0;                                    // set by the station search task: loop() starts the radio for this long
+volatile int localSkip = 0, localShuffleReq = 0;                    // asked of the card task: +1 next, -1 previous; 1 shuffle on, 2 off
+volatile bool localShuffle = false;
+volatile bool rbWanted = false;                                     // a station search is running and its result should play
+char localTitle[48] = "", localStatus[48] = "";
 const uint32_t MUSIC_FADE_MS = 60000;
 
 void musicStart(int kind, int minutes) {
+  localStatus[0] = 0;
   musicEndMs = millis() + constrain(minutes, 1, 180) * 60000UL;
   musicKind = constrain(kind, 0, MUSIC_KINDS - 1);
 }
-void musicStop() { musicKind = MUSIC_OFF; }
+void musicStop() { musicKind = MUSIC_OFF; rbWanted = false; rbStartMinutes = 0; }
 int musicMinutesLeft() { return musicKind < 0 ? 0 : (int)((musicEndMs - millis() + 59999) / 60000); }
+
+// ---- search for a station by genre or name on Radio Browser, in a task (never on loop()) ----
+String rbUrl, rbName;                                               // the station found; used while rbActive
+volatile bool rbActive = false, rbBusy = false;
+char rbQuery[48] = "";
+int rbMinutes = 30;
+
+void rbTask(void*) {
+  char url[200], name[48], enc[160];
+  bool found = false;
+  {
+    NetUse use;
+    if (netUp()) {
+      urlEncode(rbQuery, enc, sizeof(enc));
+      for (int pass = 0; pass < 2 && !found; pass++) {              // first as a genre tag, then as part of a name
+        String api = String("https://all.api.radio-browser.info/json/stations/search?") + (pass ? "name=" : "tag=") + enc +
+                     "&codec=MP3&hidebroken=true&lastcheckok=1&order=clickcount&reverse=true&limit=8";
+        NetworkClientSecure tls;
+        tls.useBuiltinCACertBundle();
+        HTTPClient http;
+        http.setConnectTimeout(5000); http.setTimeout(8000);
+        if (!http.begin(tls, api)) continue;
+        http.setUserAgent("alarm-clock");
+        if (http.GET() == 200 && http.getSize() < 60000) {
+          String body = http.getString();
+          found = rbParseFirst(body.c_str(), url, sizeof(url), name, sizeof(name));
+        }
+        http.end();
+      }
+    }
+  }
+  if (found) { rbUrl = url; rbName = name; rbActive = true; Serial.printf("radio search \"%s\": %s\n", rbQuery, name); }
+  else Serial.printf("radio search \"%s\": nothing found, the usual station instead\n", rbQuery);
+  radioGen++; ringFlush = true;
+  if (rbWanted) rbStartMinutes = rbMinutes;
+  rbWanted = false;
+  rbBusy = false;
+  vTaskDelete(nullptr);
+}
+void rbSearch(const char* q, int minutes) {
+  if (rbBusy) return;
+  rbBusy = true; rbWanted = true; rbMinutes = minutes;
+  snprintf(rbQuery, sizeof(rbQuery), "%s", q);
+  xTaskCreatePinnedToCore(rbTask, "rbsearch", 12288, nullptr, 1, nullptr, 0);
+}
 
 // ---- the radio: a task reads the stream and decodes it into a ring buffer, 16 kHz mono ----
 const int RADIO_BUF = SR * 3;                                      // 3 s of sound
@@ -923,7 +981,7 @@ void radioPcm(MP3FrameInfo& info, short* pcm, size_t len, void*) {
     rsN++;
     if ((rsPhase += 1) < step) continue;
     rsPhase -= step;
-    while (radioHead - radioTail >= RADIO_BUF && musicKind == MUSIC_RADIO) vTaskDelay(pdMS_TO_TICKS(5));   // full: wait
+    while (radioHead - radioTail >= RADIO_BUF && musicUsesRing(musicKind)) vTaskDelay(pdMS_TO_TICKS(5));   // full: wait
     radioBuf[radioHead % RADIO_BUF] = (int16_t)(rsAcc / rsN);
     radioHead++;
     rsAcc = 0; rsN = 0;
@@ -936,6 +994,8 @@ void radioTask(void*) {
   int fails = 0;
   while (musicKind == MUSIC_RADIO) {
     bool ok = false;
+    uint32_t gen = radioGen;
+    String url = rbActive ? rbUrl : radioStation >= 0 && radioStation < STATION_COUNT ? String(STATIONS[radioStation].url) : radioUrl;
     {
       NetUse use;                                                   // keeps Wi-Fi on while it plays
       if (netUp()) {
@@ -945,7 +1005,7 @@ void radioTask(void*) {
         HTTPClient http;
         http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
         http.setConnectTimeout(5000); http.setTimeout(8000);
-        if (radioUrl.startsWith("https") ? http.begin(tls, radioUrl) : http.begin(plain, radioUrl)) {
+        if (url.startsWith("https") ? http.begin(tls, url) : http.begin(plain, url)) {
           http.setUserAgent("alarm-clock");
           int code = http.GET();
           if (code == 200) {
@@ -953,7 +1013,7 @@ void radioTask(void*) {
             mp3->begin();
             NetworkClient* s = http.getStreamPtr();
             Serial.println("radio: playing");
-            for (uint32_t last = millis(); musicKind == MUSIC_RADIO && http.connected() && millis() - last < 8000;) {
+            for (uint32_t last = millis(); musicKind == MUSIC_RADIO && gen == radioGen && http.connected() && millis() - last < 8000;) {
               int n = s->available();
               if (n <= 0) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
               n = s->read(chunk, min(n, (int)sizeof(chunk)));
@@ -974,6 +1034,127 @@ void radioTask(void*) {
   delete mp3;
   radioTaskOn = false;
   vTaskDelete(nullptr);
+}
+
+// ---- the card: /music/*.mp3 on the TF card (SDMMC, 1-bit), else on the flash's FAT partition ----
+#define PIN_SD_CLK 38      // LCDWIKI ES3C28P TF slot (SDMMC): CLK 38, CMD 40, D0 39
+#define PIN_SD_CMD 40
+#define PIN_SD_D0  39
+#define LOCAL_NAME 64
+struct LocalName { char s[LOCAL_NAME]; };
+LocalName* localNames = nullptr;                                    // file names in /music, sorted
+int localCount = 0;
+fs::FS* localFs = nullptr;
+bool sdMounted = false;
+Playlist playlist;
+
+static int localNameCmp(const void* a, const void* b) { return strcasecmp(((const LocalName*)a)->s, ((const LocalName*)b)->s); }
+
+int localScanDir(fs::FS& fs) {
+  File dir = fs.open("/music");
+  if (!dir || !dir.isDirectory()) return 0;
+  int n = 0;
+  for (File e = dir.openNextFile(); e && n < PLAYLIST_MAX; e = dir.openNextFile()) {
+    const char* name = e.name();
+    if (!e.isDirectory() && isMusicFileName(name) && strlen(name) < LOCAL_NAME) strcpy(localNames[n++].s, name);
+    e.close();
+  }
+  dir.close();
+  qsort(localNames, n, sizeof(LocalName), localNameCmp);
+  return n;
+}
+
+// mounts the card (or the flash) and lists the files; false = nothing to play (localStatus says why)
+bool localOpen() {
+  if (!localNames) localNames = (LocalName*)allocBig(PLAYLIST_MAX * sizeof(LocalName));
+  if (!localNames) { strcpy(localStatus, "Out of memory"); return false; }
+  if (sdMounted) { SD_MMC.end(); sdMounted = false; }               // a card may have been swapped
+  SD_MMC.setPins(PIN_SD_CLK, PIN_SD_CMD, PIN_SD_D0);
+  bool card = SD_MMC.begin("/sdcard", true, false, 20000) && SD_MMC.cardType() != CARD_NONE;
+  sdMounted = card;
+  localCount = 0;
+  if (card) { localFs = &SD_MMC; localCount = localScanDir(SD_MMC); }
+  if (!localCount && FFat.begin(false)) { localFs = &FFat; localCount = localScanDir(FFat); }
+  if (!localCount) { strcpy(localStatus, card ? "No .mp3 files in /music" : "No card or music"); return false; }
+  playlist.reset(localCount, localShuffle, esp_random() | 1);
+  Serial.printf("card: %d files from %s\n", localCount, localFs == &SD_MMC ? "the TF card" : "flash");
+  return true;
+}
+
+void localTask(void*) {
+  static uint8_t chunk[1024];
+  MP3DecoderHelix* mp3 = new MP3DecoderHelix(radioPcm);
+  int bad = 0;
+  if (localOpen()) {
+    while (musicKind == MUSIC_LOCAL) {
+      if (localShuffleReq) { playlist.setShuffle(localShuffleReq == 1); localShuffleReq = 0; }
+      char path[LOCAL_NAME + 8];
+      snprintf(path, sizeof(path), "/music/%s", localNames[playlist.current()].s);
+      File f = localFs->open(path);
+      uint32_t before = radioHead;
+      if (f) {
+        snprintf(localTitle, sizeof(localTitle), "%s", localNames[playlist.current()].s);
+        char* dot = strrchr(localTitle, '.'); if (dot) *dot = 0;
+        Serial.printf("card: %s\n", path);
+        mp3->begin();
+        while (musicKind == MUSIC_LOCAL && !localSkip && !localShuffleReq && f.available()) {
+          int n = f.read(chunk, sizeof(chunk));
+          if (n <= 0) break;
+          mp3->write(chunk, n);
+          vTaskDelay(1);                                              // let the lower priority tasks run
+        }
+        mp3->end();
+        f.close();
+      }
+      if (musicKind != MUSIC_LOCAL) break;
+      if (localShuffleReq) continue;                                // same track goes on in the new order
+      int skip = localSkip; localSkip = 0;
+      if (!skip && radioHead - before < (uint32_t)SR) {             // under a second came out: unreadable file or card pulled
+        if (++bad >= min(localCount, 5)) { strcpy(localStatus, "Cannot read the files"); break; }
+      } else bad = 0;
+      if (skip < 0) playlist.prev(); else playlist.next();
+      if (skip) ringFlush = true;
+    }
+  }
+  if (musicKind == MUSIC_LOCAL) {                                   // nothing to play: the ocean instead, like the radio
+    Serial.printf("card: %s, playing the ocean instead\n", localStatus);
+    musicKind = MUSIC_OCEAN;
+  }
+  localTitle[0] = 0;
+  delete mp3;
+  radioTaskOn = false;
+  vTaskDelete(nullptr);
+}
+
+// ---- controls shared by the screen, the voice and the serial port ----
+void musicSetStation(int idx) {
+  rbActive = false;
+  radioStation = idx;
+  prefs.putChar("stn", (int8_t)idx);
+  radioGen++;                                                       // a running radio reconnects to it
+  if (musicKind == MUSIC_RADIO) ringFlush = true;
+}
+void musicSetShuffle(bool on) { localShuffle = on; prefs.putBool("shuf", on); if (musicKind == MUSIC_LOCAL) localShuffleReq = on ? 1 : 2; }
+void musicStep(int dir) {                                           // next / previous track, or station
+  if (musicKind == MUSIC_LOCAL) localSkip = dir;
+  else musicSetStation(stationStep(radioStation, dir));
+}
+const char* radioStationName() { int s = radioStation; if (rbActive) return rbName.c_str(); return s >= 0 && s < STATION_COUNT ? STATIONS[s].name : "My station"; }
+
+// what Clocky, the serial port or a button asked for
+void musicApply(const PlayCmd& c, int defaultMinutes) {
+  int minutes = c.minutes > 0 ? c.minutes : defaultMinutes;
+  if (c.query[0] && c.kind == MUSIC_RADIO && c.station < 0 && !c.action) { rbSearch(c.query, minutes); return; }   // a genre or name: search Radio Browser
+  if (c.action == PLAY_SHUFFLE_ON || c.action == PLAY_SHUFFLE_OFF) musicSetShuffle(c.action == PLAY_SHUFFLE_ON);
+  bool step = c.action == PLAY_NEXT || c.action == PLAY_PREV;
+  if (step && !c.explicitKind && musicUsesRing(musicKind)) { musicStep(c.action == PLAY_NEXT ? 1 : -1); return; }
+  if (c.station >= 0) musicSetStation(c.station);
+  if (musicKind == c.kind && (c.kind == MUSIC_LOCAL || (c.kind == MUSIC_RADIO && c.station >= 0))) {   // already on it: change, do not restart
+    if (c.minutes > 0) musicEndMs = millis() + minutes * 60000UL;
+    if (step && c.kind == MUSIC_LOCAL) localSkip = c.action == PLAY_NEXT ? 1 : -1;
+    return;
+  }
+  musicStart(c.kind, minutes);
 }
 
 // ---- the sounds made here ----
@@ -1071,6 +1252,7 @@ float lullabySample() {
 
 // one block of the chosen sound, at the voice volume; called by the audio task
 void musicBlock() {
+  if (ringFlush) { ringFlush = false; radioTail = radioHead; }
   uint32_t now = millis();
   int kind = musicKind;
   if (kind < 0) return;
@@ -1078,7 +1260,7 @@ void musicBlock() {
   float fade = min(1.0f, (musicEndMs - now) / (float)MUSIC_FADE_MS), vol = volVoice * fade;
   for (int i = 0; i < 256; i++) {
     float v;
-    if (kind == MUSIC_RADIO) {
+    if (musicUsesRing(kind)) {
       if (radioTail < radioHead) v = radioBuf[radioTail++ % RADIO_BUF] * 0.8f;
       else v = 0;                                                    // still filling
     } else {
@@ -1093,12 +1275,14 @@ void musicBlock() {
 
 // the loop starts the radio's task when the radio is chosen
 void musicService() {
-  if (musicKind == MUSIC_RADIO && !radioTaskOn) {
+  if (rbStartMinutes > 0) { int m = rbStartMinutes; rbStartMinutes = 0; musicStart(MUSIC_RADIO, m); }   // a search finished
+  int kind = musicKind;
+  if (musicUsesRing(kind) && !radioTaskOn) {                        // one task at a time feeds the ring buffer
     if (!radioBuf) radioBuf = (int16_t*)allocBig(RADIO_BUF * 2);
     if (!radioBuf) { musicKind = MUSIC_OCEAN; return; }
     radioHead = radioTail = 0; rsAcc = 0; rsN = 0; rsPhase = 0;
     radioTaskOn = true;
-    xTaskCreatePinnedToCore(radioTask, "radio", 12288, nullptr, 1, nullptr, 0);
+    xTaskCreatePinnedToCore(kind == MUSIC_LOCAL ? localTask : radioTask, kind == MUSIC_LOCAL ? "card" : "radio", 12288, nullptr, 1, nullptr, 0);
   }
 }
 
@@ -1111,10 +1295,8 @@ void musicFromReply(String& text) {
     int j = text.indexOf(']', i);
     String cmd = text.substring(i + 5, j > i ? j : text.length());
     cmd.trim(); cmd.toLowerCase();
-    int kind = MUSIC_RADIO;
-    for (int k = 0; k < MUSIC_KINDS; k++) if (cmd.startsWith(MUSIC_WORDS[k])) kind = k;
-    int sp = cmd.indexOf(' '), minutes = sp > 0 ? cmd.substring(sp + 1).toInt() : 0;
-    pendingMusic = kind; pendingMinutes = minutes > 0 ? minutes : 30;   // starts once Clocky has finished talking
+    pendingCmd = parsePlayCmd(cmd.c_str());
+    pendingMusic = pendingCmd.kind;                                 // starts once Clocky has finished talking
     text.remove(i, (j > i ? j + 1 : text.length()) - i);
   }
   text.trim();
@@ -1123,9 +1305,11 @@ void musicFromReply(String& text) {
 // ---- the MUSIC screen: the sounds, how long, stop ----
 const int MUSIC_TIMES[] = {15, 30, 45, 60, 90};
 int musicTimeIdx = 1;
-Btn musicBtn(int k) { return k < 3 ? Btn{12 + k * 102, 40, 94, 40} : Btn{63 + (k - 3) * 102, 88, 94, 40}; }
-Btn musicTimeBtn(int k) { return Btn{14 + k * 60, 152, 52, 34}; }
-const Btn B_MUSIC_STOP = {12, 196, 140, 40}, B_MUSIC_DONE = {168, 196, 140, 40};
+Btn musicBtn(int k) { return Btn{12 + (k % 3) * 102, 34 + (k / 3) * 44, 94, 38}; }
+Btn musicTimeBtn(int k) { return Btn{14 + k * 60, 172, 52, 26}; }
+// the row under the sounds: previous / name / (shuffle) / next, for the station or the track
+const Btn B_MUSIC_PREV = {12, 122, 40, 32}, B_MUSIC_SHUF = {214, 122, 54, 32}, B_MUSIC_NEXT = {272, 122, 36, 32};
+const Btn B_MUSIC_STOP = {12, 202, 140, 34}, B_MUSIC_DONE = {168, 202, 140, 34};
 
 void drawMusic() {
   const auto L = lgfx::textdatum_t::middle_left;
@@ -1140,7 +1324,21 @@ void drawMusic() {
     pill(r.x, r.y, r.w, r.h, on ? RED : WHITE, 40);
     label(MUSIC_NAMES[k], r.x + r.w / 2, r.y + r.h / 2, on ? WHITE : NAVY);
   }
-  label("Stop after", 14, 141, DIM, SMALL, L);
+  {
+    bool card = musicKind == MUSIC_LOCAL, failed = localStatus[0] && !musicUsesRing(musicKind);
+    const char* name = failed ? localStatus : card ? (localTitle[0] ? localTitle : "Reading the card...") : radioStationName();
+    char nb[26]; snprintf(nb, sizeof(nb), "%s", name);                // the row is narrow
+    rrect(B_MUSIC_PREV.x, B_MUSIC_PREV.y, B_MUSIC_PREV.w, B_MUSIC_PREV.h, 10, SAND);
+    label("<", B_MUSIC_PREV.x + B_MUSIC_PREV.w / 2, B_MUSIC_PREV.y + B_MUSIC_PREV.h / 2, NAVY);
+    rrect(B_MUSIC_NEXT.x, B_MUSIC_NEXT.y, B_MUSIC_NEXT.w, B_MUSIC_NEXT.h, 10, SAND);
+    label(">", B_MUSIC_NEXT.x + B_MUSIC_NEXT.w / 2, B_MUSIC_NEXT.y + B_MUSIC_NEXT.h / 2, NAVY);
+    label(nb, 56, B_MUSIC_PREV.y + 16, failed ? RED : NAVY, SMALL, L);
+    if (card) {
+      rrect(B_MUSIC_SHUF.x, B_MUSIC_SHUF.y, B_MUSIC_SHUF.w, B_MUSIC_SHUF.h, 10, localShuffle ? NAVY : SAND);
+      label("MIX", B_MUSIC_SHUF.x + B_MUSIC_SHUF.w / 2, B_MUSIC_SHUF.y + 16, localShuffle ? WHITE : NAVY);
+    }
+  }
+  label("Stop after (minutes)", 14, 162, DIM, SMALL, L);
   for (int k = 0; k < 5; k++) {
     Btn r = musicTimeBtn(k);
     bool on = musicTimeIdx == k;
@@ -2695,8 +2893,10 @@ String azChatAnswer(const String& question) {
                "and ends calm and peaceful, in the language they asked in, and put [STORY] at the very end. "
                "You can play sounds on the clock: relaxing music from the radio, lullaby melodies, rain, ocean waves or soft noise. "
                "When the child asks for music or sounds, for example to relax or to fall asleep, answer with one short friendly sentence "
-               "and put [PLAY x N] at the very end, where x is radio, lullaby, rain, ocean or noise (radio when they just say music) and N "
-               "is the minutes they asked for, 30 if they did not say, at most 120. To stop the music, put [STOP MUSIC] at the end. "
+               "and put [PLAY x N] at the very end, where x is radio, lullaby, rain, ocean or noise (radio when they just say music), or a kind of radio such as jazz, classical, kids, "
+               "lullaby, quran, arabic, chill or folk, or card for the music files on the clock's memory card (card shuffle to mix them), and N "
+               "is the minutes they asked for, 30 if they did not say, at most 120. For the next or previous song or station, put [PLAY next] or [PLAY prev] "
+               "(no minutes). To stop the music, put [STOP MUSIC] at the end. "
                "You can set timers and reminders on the clock. For a timer, or to be reminded in some minutes, put [TIMER N what] at "
                "the very end, where N is the minutes (a decimal like 0.5 for 30 seconds) and what is a few words about it, or nothing. "
                "To be reminded at a time of day, put [REMIND HH:MM what] with a 24-hour time. To cancel them all, put [CANCEL TIMERS]. "
@@ -3046,7 +3246,7 @@ struct MusicWhileTalking {
   MusicWhileTalking() { musicPause = true; }
   ~MusicWhileTalking() {
     musicPause = false;
-    if (pendingMusic >= 0) { musicStart(pendingMusic, pendingMinutes); pendingMusic = MUSIC_OFF; }
+    if (pendingMusic >= 0) { pendingMusic = MUSIC_OFF; musicApply(pendingCmd, 30); }
   }
 };
 
@@ -3449,11 +3649,11 @@ void handleCommand(char* line) {
 #endif
   else if (!strcmp(line, "diag")) { drawDiag(); Serial.println("ok"); }
   else if (!strcmp(line, "pomo")) { pomoTap(millis()); Serial.println(pomoMode ? "pomodoro: focus" : "pomodoro: stopped"); }
-  else if (!strcmp(line, "music")) {                               // music [radio|lullaby|rain|ocean|noise|stop] [minutes]
+  else if (!strcmp(line, "music")) {                               // music [radio|jazz|classical|...|lullaby|rain|ocean|noise|card|next|prev|shuffle|list|stop] [minutes]
     String a = arg ? arg : ""; a.toLowerCase();
     if (a.startsWith("stop")) musicStop();
-    else for (int k = 0; k < MUSIC_KINDS; k++)
-      if (a.startsWith(MUSIC_WORDS[k])) { int sp = a.indexOf(' '); musicStart(k, sp > 0 ? a.substring(sp + 1).toInt() : 30); }
+    else if (a.startsWith("list")) { for (int i = 0; i < STATION_COUNT; i++) Serial.printf("  %2d %s: %s (%s)\n", i, STATIONS[i].key, STATIONS[i].name, STATIONS[i].words); }
+    else if (a.length()) musicApply(parsePlayCmd(a.c_str()), 30);          // music jazz 30 | music card shuffle | music next | music list
     Serial.printf("music: %s, %d min left, radio decoded %.1f s, free PSRAM %u KB\n", musicKind >= 0 ? MUSIC_NAMES[musicKind] : "off",
                   musicMinutesLeft(), radioHead / (float)SR, (unsigned)(ESP.getFreePsram() / 1024));
   }
@@ -3600,6 +3800,7 @@ void setup() {
   azName = prefs.getString("az_name", "Clocky"); azVoice = prefs.getString("az_voice", AZURE_VOICE);
   azVoiceAr = prefs.getString("az_voice_ar", AZURE_VOICE_AR);
   radioUrl = prefs.getString("radio", RADIO_URL);
+  radioStation = constrain((int)prefs.getChar("stn", -1), -1, STATION_COUNT - 1); localShuffle = prefs.getBool("shuf", false);
   listenerAges = prefs.getString("ages", "");
   remLoad();
   volVoice = prefs.getFloat("vol_v", VOLUME_MAX); volAlarm = prefs.getFloat("vol_a", VOLUME_MAX);
@@ -3857,6 +4058,9 @@ void loop() {
             musicTimeIdx = k; beep(1700);
             if (musicKind >= 0) musicEndMs = millis() + MUSIC_TIMES[k] * 60000UL;   // a new time for what plays
           }
+        if (hit(B_MUSIC_PREV, tx, ty)) { musicStep(-1); beep(1700); }
+        if (hit(B_MUSIC_NEXT, tx, ty)) { musicStep(1); beep(1700); }
+        if (musicKind == MUSIC_LOCAL && hit(B_MUSIC_SHUF, tx, ty)) { musicSetShuffle(!localShuffle); beep(1700); }
         if (hit(B_MUSIC_STOP, tx, ty)) { musicStop(); beep(900); }
       }
       if ((tap && hit(B_MUSIC_DONE, tx, ty)) || shortPress || ms - lastInputMs > 30000) { screen = SCR_CLOCK; beep(1300); }
@@ -3917,7 +4121,7 @@ void loop() {
   static int lastSec = -1;
   if (tOk && t.tm_sec != lastSec) { lastSec = t.tm_sec; if (screen == SCR_CLOCK) redraw = true; }
   musicService();
-  uint32_t idleMhz = screen == SCR_CLOCK && !ringing && frameMs != 0 && !portal && !settingsOn && musicKind != MUSIC_RADIO ? 80 : 240;
+  uint32_t idleMhz = screen == SCR_CLOCK && !ringing && frameMs != 0 && !portal && !settingsOn && !musicUsesRing(musicKind) ? 80 : 240;
   cpuSpeed(idleMhz);
 
   // ---- draw ----
