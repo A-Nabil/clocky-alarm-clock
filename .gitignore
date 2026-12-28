@@ -13,3 +13,7 @@ firmware/screenshots/s9_welcome.png
 firmware/screenshots/s12_themes.png
 firmware/screenshots/s14_pixel_jump.png
 firmware/screenshots/s17_block_jump.png
+
+# wake word models: built by firmware/tools/make_wake_models.py
+firmware/tools/esp-sr-*/
+firmware/tools/srmodels.bin

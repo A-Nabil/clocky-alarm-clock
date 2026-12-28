@@ -82,6 +82,10 @@ using namespace libhelix;
 #endif
 #include "alarm_logic.h"         // the "should it ring now?" decision, unit-tested on a PC
 #include "watchdog.h"
+#include "esp_partition.h"
+#include "esp_afe_sr_models.h"   // ESP-SR (in the esp32 core): the wake word
+#include "esp_wn_models.h"
+#include "model_path.h"
 #include "music_logic.h"         // music kinds, stations (stations.h), [PLAY] parsing, playlist: unit-tested on a PC
 
 // ---------------- Board pins (LCDWIKI ES3C28P) ----------------
@@ -913,13 +917,19 @@ volatile bool rbWanted = false;                                     // a station
 char localTitle[48] = "", localStatus[48] = "";
 const uint32_t MUSIC_FADE_MS = 60000;
 
+struct HomeTrack { char id[16]; char title[48]; bool yt; };      // a song from the Pi: its library, or YouTube
+const int HOME_MAX = 20;
+HomeTrack homeQ[HOME_MAX];
+volatile int homeN = 0, homePos = 0;
+volatile bool homeActive = false, homeBusy = false;             // the radio plays the songs found / a search is running
+
 void musicStart(int kind, int minutes) {
   localStatus[0] = 0;
   musicEndMs = millis() + constrain(minutes, 1, 180) * 60000UL;
   musicKind = constrain(kind, 0, MUSIC_KINDS - 1);
   musicHeld = false;
 }
-void musicStop() { musicKind = MUSIC_OFF; musicHeld = false; rbWanted = false; rbStartMinutes = 0; }
+void musicStop() { musicKind = MUSIC_OFF; musicHeld = false; rbWanted = false; rbStartMinutes = 0; homeActive = false; }
 void musicSetVolume(float v) { volVoice = constrain(lroundf(v * 10), 0L, 10L) / 10.0f; prefs.putFloat("vol_v", volVoice); }   // steps of 10 %, the voice's volume too
 int musicMinutesLeft() { return musicKind < 0 ? 0 : (int)((musicEndMs - millis() + 59999) / 60000); }
 
@@ -969,8 +979,83 @@ void rbSearch(const char* q, int minutes) {
   xTaskCreatePinnedToCore(rbTask, "rbsearch", 16384, nullptr, 1, nullptr, 0);
 }
 
+// ---- the family's songs on the Raspberry Pi (and YouTube through it), searched in a task ----
+// "play tyla": the Pi's music library first, then YouTube (in kid mode the Pi only lets through what passed its
+// suitability check), then Radio Browser. The songs found play one after another; next / previous step through them.
+extern String schedUrl, schedToken;                                 // the Pi's address and token, from the settings page
+char homeQuery[48] = "";
+int homeMinutes = 30;
+
+bool homeReady() { return schedUrl.length() && schedToken.length(); }
+String homeBase() { String b = schedUrl; while (b.endsWith("/")) b.remove(b.length() - 1); return b; }
+String homeTrackUrl(int k) { return homeBase() + (homeQ[k].yt ? "/clocky/yt/stream?id=" : "/clocky/music/stream?id=") + homeQ[k].id; }
+void homeHeaders(HTTPClient& http) { http.addHeader("X-Clocky-Token", schedToken); http.addHeader("X-Clocky-Mode", "kid"); }   // the children's clock
+
+// asks the Pi for songs: fills homeFound, returns how many
+HomeTrack homeFound[HOME_MAX];                                     // a search's songs, before they replace the list
+int homeFetch(const String& path, bool yt) {
+  HomeTrack* q = homeFound;
+  NetworkClient client;
+  HTTPClient http;
+  http.setConnectTimeout(3000); http.setTimeout(12000);            // a YouTube search takes a few seconds
+  http.useHTTP10(true);                                             // no chunks (see azPost)
+  if (!http.begin(client, homeBase() + path)) return 0;
+  homeHeaders(http);
+  int code = http.GET(), n = 0;
+  String body = code == 200 ? http.getString() : "";
+  http.end();
+  if (code != 200) { Serial.printf("home music: %s HTTP %d\n", yt ? "YouTube" : "library", code); return 0; }
+  for (const char* p = body.c_str(); n < HOME_MAX && (p = strchr(p, '{')); ) {   // [{"id":..,"title":..}, ...]
+    const char* e = strchr(p, '}');
+    if (!e) break;
+    if (jsonStr(p, e, "id", q[n].id, sizeof(q[n].id))) {
+      q[n].title[0] = 0;
+      if (!jsonStr(p, e, "title", q[n].title, sizeof(q[n].title)) && !q[n].title[0]) strcpy(q[n].title, "Song");   // a long title is cut
+      q[n].yt = yt; n++;
+    }
+    p = e + 1;
+  }
+  return n;
+}
+
+void homeTask(void*) {
+  char enc[160];
+  urlEncode(homeQuery, enc, sizeof(enc));
+  int n = 0;
+  {
+    NetUse use;
+    if (netUp()) {
+      n = homeFetch(String("/clocky/music/search?q=") + enc, false);
+      if (!n && homeQuery[0]) n = homeFetch(String("/clocky/yt/search?q=") + enc, true);
+    }
+  }
+  bool wanted = rbWanted;                                           // not stopped meanwhile
+  rbWanted = false;
+  if (n && wanted) {
+    homeActive = false;                                             // radioTask must not read the list while it changes
+    memcpy(homeQ, homeFound, n * sizeof(HomeTrack)); homeN = n; homePos = 0;
+    rbActive = false; homeActive = true;
+    Serial.printf("home music \"%s\": %d songs, first \"%s\"%s\n", homeQuery, n, homeFound[0].title, homeFound[0].yt ? " (YouTube)" : "");
+    radioGen++; ringFlush = true;
+    rbStartMinutes = homeMinutes;
+  } else if (wanted && homeQuery[0]) {
+    Serial.printf("home music \"%s\": nothing, searching the radio stations\n", homeQuery);
+    rbSearch(homeQuery, homeMinutes);
+  }
+  homeBusy = false;
+  vTaskDelete(nullptr);
+}
+void homeSearch(const char* q, int minutes) {
+  if (homeBusy) return;
+  homeBusy = true; rbWanted = true; homeMinutes = minutes;
+  snprintf(homeQuery, sizeof(homeQuery), "%s", strcmp(q, "home") ? q : "");   // [PLAY home]: the whole library
+  xTaskCreatePinnedToCore(homeTask, "homesearch", 12288, nullptr, 1, nullptr, 0);
+}
+
 // ---- the radio: a task reads the stream and decodes it into a ring buffer, 16 kHz mono ----
-const int RADIO_BUF = SR * 3;                                      // 3 s of sound
+const int RADIO_BUF = SR * 10;                                     // 10 s of sound
+volatile bool radioFilling = true;                                 // waiting for enough sound before playing on
+volatile uint32_t radioUnderruns = 0;
 int16_t* radioBuf = nullptr;
 volatile uint32_t radioHead = 0, radioTail = 0;                    // written by the radio task, read by the audio task
 volatile bool radioTaskOn = false;
@@ -1001,9 +1086,12 @@ void radioTask(void*) {
     uint32_t gen = radioGen;
     bool searched = rbActive;                                       // playing what a station search found
     String url = searched ? rbUrl : radioStation >= 0 && radioStation < STATION_COUNT ? String(STATIONS[radioStation].url) : radioUrl;
+    bool home = homeActive; int hpos = homePos;
+    if (home) url = homeTrackUrl(hpos);
     {
       NetUse use;                                                   // keeps Wi-Fi on while it plays
       if (netUp()) {
+        WiFi.setSleep(false);                                       // Wi-Fi power saving makes the stream stutter
         NetworkClient plain;
         NetworkClientSecure tls;
         tls.useBuiltinCACertBundle();
@@ -1012,6 +1100,7 @@ void radioTask(void*) {
         http.setConnectTimeout(5000); http.setTimeout(8000);
         if (url.startsWith("https") ? http.begin(tls, url) : http.begin(plain, url)) {
           http.setUserAgent("alarm-clock");
+          if (home) homeHeaders(http);
           int code = http.GET();
           if (code == 200) {
             ok = true; fails = 0;
@@ -1030,7 +1119,13 @@ void radioTask(void*) {
         }
       }
     }
+    // a song ended, the next one (the list goes round)
+    if (home && ok && homeActive && gen == radioGen && musicKind == MUSIC_RADIO && homeN > 0) { homePos = (hpos + 1) % homeN; radioGen++; }
     if (!ok && ++fails >= 2 && musicKind == MUSIC_RADIO) {
+      if (home && homeActive && gen == radioGen) {
+        Serial.println("radio: the Pi's song does not play, the usual station instead");
+        homeActive = false; fails = 0; radioGen++;
+      } else
       if (searched && rbActive && gen == radioGen) {                // the station a search found does not play: the usual one instead
         Serial.println("radio: the station found does not play, the usual one instead");
         rbActive = false; fails = 0; radioGen++;
@@ -1039,8 +1134,9 @@ void radioTask(void*) {
         musicKind = MUSIC_OCEAN;
       }
     }
-    if (musicKind == MUSIC_RADIO) vTaskDelay(pdMS_TO_TICKS(2000));  // dropped: try again
+    if (musicKind == MUSIC_RADIO && gen == radioGen) vTaskDelay(pdMS_TO_TICKS(2000));   // dropped: try again
   }
+  WiFi.setSleep(true);
   delete mp3;
   radioTaskOn = false;
   vTaskDelete(nullptr);
@@ -1139,6 +1235,7 @@ void localTask(void*) {
 // ---- controls shared by the screen, the voice and the serial port ----
 void musicSetStation(int idx) {
   rbActive = false;
+  homeActive = false;
   radioStation = idx;
   prefs.putChar("stn", (int8_t)idx);
   radioGen++;                                                       // a running radio reconnects to it
@@ -1147,13 +1244,19 @@ void musicSetStation(int idx) {
 void musicSetShuffle(bool on) { localShuffle = on; prefs.putBool("shuf", on); if (musicKind == MUSIC_LOCAL) localShuffleReq = on ? 1 : 2; }
 void musicStep(int dir) {                                           // next / previous track, or station
   if (musicKind == MUSIC_LOCAL) localSkip = dir;
+  // the songs from the Pi
+  else if (homeActive && homeN > 0) { homePos = (homePos + dir + homeN) % homeN; radioGen++; if (musicKind == MUSIC_RADIO) ringFlush = true; }
   else musicSetStation(stationStep(radioStation, dir));
 }
-const char* radioStationName() { int s = radioStation; if (rbActive) return rbName.c_str(); return s >= 0 && s < STATION_COUNT ? STATIONS[s].name : "My station"; }
+const char* radioStationName() {
+  if (homeActive) return homeQ[homePos].title;
+  int s = radioStation; if (rbActive) return rbName.c_str(); return s >= 0 && s < STATION_COUNT ? STATIONS[s].name : "My station"; }
 
 // what Clocky, the serial port or a button asked for
 void musicApply(const PlayCmd& c, int defaultMinutes) {
   int minutes = c.minutes > 0 ? c.minutes : defaultMinutes;
+  // a name is looked for on the Pi first
+  if (c.query[0] && c.kind == MUSIC_RADIO && c.station < 0 && !c.action && homeReady()) { homeSearch(c.query, minutes); return; }
   if (c.query[0] && c.kind == MUSIC_RADIO && c.station < 0 && !c.action) { rbSearch(c.query, minutes); return; }   // a genre or name: search Radio Browser
   if (c.action == PLAY_SHUFFLE_ON || c.action == PLAY_SHUFFLE_OFF) musicSetShuffle(c.action == PLAY_SHUFFLE_ON);
   bool step = c.action == PLAY_NEXT || c.action == PLAY_PREV;
@@ -1262,7 +1365,7 @@ float lullabySample() {
 
 // one block of the chosen sound, at the voice volume; called by the audio task
 void musicBlock() {
-  if (ringFlush) { ringFlush = false; radioTail = radioHead; }
+  if (ringFlush) { ringFlush = false; radioTail = radioHead; radioFilling = true; }
   uint32_t now = millis();
   int kind = musicKind;
   if (kind < 0) return;
@@ -1271,8 +1374,10 @@ void musicBlock() {
   for (int i = 0; i < 256; i++) {
     float v;
     if (musicUsesRing(kind)) {
-      if (radioTail < radioHead) v = radioBuf[radioTail++ % RADIO_BUF] * 0.8f;
-      else v = 0;                                                    // still filling
+      uint32_t have = radioHead - radioTail;
+      if (radioFilling && have >= (uint32_t)SR * 2) radioFilling = false;   // 2 s ready: play
+      if (!radioFilling && have == 0) { radioFilling = true; radioUnderruns++; }   // ran dry: wait for 2 s again
+      v = radioFilling ? 0 : radioBuf[radioTail++ % RADIO_BUF] * 0.8f;
     } else {
       v = kind == MUSIC_LULLABY ? lullabySample() : kind == MUSIC_RAIN ? rainSample() : kind == MUSIC_OCEAN ? oceanSample() : noiseSample();
       v *= 9000;
@@ -1294,7 +1399,7 @@ void musicService() {
   if (musicUsesRing(kind) && !radioTaskOn) {                        // one task at a time feeds the ring buffer
     if (!radioBuf) radioBuf = (int16_t*)allocBig(RADIO_BUF * 2);
     if (!radioBuf) { musicKind = MUSIC_OCEAN; return; }
-    radioHead = radioTail = 0; rsAcc = 0; rsN = 0; rsPhase = 0;
+    radioHead = radioTail = 0; rsAcc = 0; rsN = 0; rsPhase = 0; radioFilling = true; radioUnderruns = 0;
     radioTaskOn = true;
     xTaskCreatePinnedToCore(kind == MUSIC_LOCAL ? localTask : radioTask, kind == MUSIC_LOCAL ? "card" : "radio", 12288, nullptr, 1, nullptr, 0);
   }
@@ -2623,6 +2728,7 @@ bool settingsOn = false;
 uint32_t settingsStartMs = 0;
 char settingsPin[7] = "";
 String azEndpoint, azKey, azStt, azChat, azTts;
+String schedUrl, schedToken;                       // the family schedule on the Raspberry Pi
 String azName = "Clocky", azVoice = AZURE_VOICE;   // the assistant's name and its Azure Speech voice
 String azVoiceAr = AZURE_VOICE_AR;                 // the voice for answers in Arabic
 String listenerAges;                               // who listens, for the stories, e.g. "9 and 12" (settings page)
@@ -2647,6 +2753,9 @@ void handleSettingsPage() {
   page += field("Speech-to-text deployment", "stt", azStt);
   page += field("Chat deployment", "chat", azChat);
   page += field("Text-to-speech deployment (optional)", "tts", azTts);
+  page += F("<h3>Family schedule (Raspberry Pi)</h3><p>Clocky only asks it when a child asks about school or sport.</p>");
+  page += field("Address", "scu", schedUrl, "text", "http://pi.local:8080");
+  page += field("Token", "sct", "", "password", schedToken.length() ? "saved - leave empty to keep it" : "not set");
   page += F("<h3>Music</h3>");
   page += field("Radio station (an MP3 stream address)", "rad", radioUrl, "text", RADIO_URL);
   page += F("<h3>Things that need a keyboard</h3><p>Theme, alarm sound and the volumes are set on the clock: tap it, then MORE.</p>");
@@ -2680,6 +2789,8 @@ void handleSettingsSave() {
   azEndpoint.trim(); azStt.trim(); azChat.trim(); azTts.trim();
   if (web.arg("key").length()) azKey = web.arg("key");               // empty = keep the saved key
   if (web.hasArg("rad")) { radioUrl = web.arg("rad"); radioUrl.trim(); if (!radioUrl.length()) radioUrl = RADIO_URL; prefs.putString("radio", radioUrl); }
+  if (web.hasArg("scu")) { schedUrl = web.arg("scu"); schedUrl.trim(); prefs.putString("sc_url", schedUrl); }
+  if (web.arg("sct").length()) { schedToken = web.arg("sct"); schedToken.trim(); prefs.putString("sc_tok", schedToken); }
   prefs.putFloat("lat", wxLat); prefs.putFloat("lon", wxLon);
   prefs.putFloat("vol_v", volVoice); prefs.putFloat("vol_a", volAlarm);
   prefs.putString("az_name", azName); prefs.putString("az_voice", azVoice); prefs.putString("az_voice_ar", azVoiceAr);
@@ -2929,6 +3040,93 @@ int memCount = 0;
 uint32_t memMs = 0;
 
 // the answer to a question
+// ---------------- Family schedule (a Raspberry Pi on the home network) ----------------
+// Clocky only asks the Pi when a child asks about school or sport: the chat model
+// gets a get_schedule tool and calls it when it needs it. Nothing is fetched otherwise.
+bool schedReady() { return schedUrl.length() && schedToken.length(); }
+
+String urlPart(const String& in) {                                   // for a query string
+  String out;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (isalnum((uint8_t)c) || c == '-' || c == '_' || c == '.') out += c;
+    else { char h[4]; snprintf(h, sizeof(h), "%%%02X", (uint8_t)c); out += h; }
+  }
+  return out;
+}
+
+// GET a path from the Pi; returns the HTTP code, the reply text in `text`
+int schedGet(const String& path, String& text) {
+  NetUse use;
+  NetworkClient client;
+  HTTPClient http;
+  http.setConnectTimeout(3000); http.setTimeout(4000);
+  String base = schedUrl; while (base.endsWith("/")) base.remove(base.length() - 1);
+  Serial.printf("schedule: GET %s\n", path.c_str());
+  if (!http.begin(client, base + path)) return -1;
+  http.addHeader("X-Clocky-Token", schedToken);
+  int code = http.GET();
+  text = code > 0 ? http.getString() : "";
+  http.end();
+  if (code != 200) Serial.printf("schedule: HTTP %d %s\n", code, text.substring(0, 120).c_str());
+  return code;
+}
+
+// how many letters must change to turn one name into the other (case ignored)
+int nameDistance(String a, String b) {
+  a.toLowerCase(); b.toLowerCase();
+  int n = b.length(), row[32];
+  if (n > 30 || a.length() > 30) return 99;
+  for (int j = 0; j <= n; j++) row[j] = j;
+  for (size_t i = 1; i <= a.length(); i++) {
+    int diag = row[0]; row[0] = i;
+    for (int j = 1; j <= n; j++) {
+      int up = row[j];
+      row[j] = min(min(row[j] + 1, row[j - 1] + 1), diag + (a[i - 1] == b[j - 1] ? 0 : 1));
+      diag = up;
+    }
+  }
+  return row[n];
+}
+
+// what the tools tell the chat model. `path` has no child yet; speech-to-text often spells
+// a name differently (Sarah for Sara), so an unknown name is retried with the closest one
+String schedAnswer(const String& path, const String& child, const char* badRequest) {
+  String text;
+  int code = schedGet(child.length() ? path + "&child=" + urlPart(child) : path, text);
+  if (code == 404) {
+    String kids;
+    if (schedGet("/clocky/kids", kids) != 200) return "There is no child called " + child + ".";
+    kids.trim();
+    String best; int bestD = 99;
+    for (int i = 0; i <= (int)kids.length();) {
+      int e = kids.indexOf(',', i); if (e < 0) e = kids.length();
+      String k = kids.substring(i, e); k.trim();
+      int d = nameDistance(child, k);
+      if (k.length() && d < bestD) { bestD = d; best = k; }
+      i = e + 1;
+    }
+    if (bestD > 2 || bestD * 2 > (int)child.length())
+      return "There is no child called " + child + ". The children are: " + kids + ". Ask who is asking.";
+    Serial.printf("schedule: %s -> %s\n", child.c_str(), best.c_str());
+    code = schedGet(path + "&child=" + urlPart(best), text);
+  }
+  if (code == 200) return text;
+  if (code == 400) return badRequest;
+  return "The schedule could not be checked right now.";
+}
+
+// get_schedule: one day's school hours, lessons, exams, homework due and sport
+String fetchSchedule(const String& day, const String& child) {
+  return schedAnswer("/clocky/schedule?day=" + urlPart(day.length() ? day : "today"), child,
+                     "That day was not understood. Use today, tomorrow, a weekday name or a date like 2026-12-24.");
+}
+
+// get_upcoming: exams and unfinished homework in the next `days` days
+String fetchUpcoming(int days, const String& child) {
+  return schedAnswer("/clocky/upcoming?days=" + String(constrain(days > 0 ? days : 7, 1, 14)), child,
+                     "Use a number of days from 1 to 14.");
+}
 
 // who the stories are for: the ages from the settings page, or older children in general
 String storyAudience() { return listenerAges.length() ? "children aged " + listenerAges : String("children aged about 10 to 14"); }
@@ -2967,6 +3165,26 @@ String azChatAnswer(const String& question) {
     sys += " C, "; sys += wxHint(); sys += ".";
   }
   sys += " Timers and reminders set now: "; sys += remList(); sys += ".";
+  if (homeReady()) sys += " The family's own songs are on the home music server, and the clock can play songs from YouTube through it: "
+                          "[PLAY home] plays the family's songs, and a singer or song name, like [PLAY tyla 30], is looked for "
+                          "in the family's songs first, then on YouTube, then on the radio, so you may promise their songs.";
+  sys += " The listeners are " + storyAudience() + ". Never play songs or singers known for explicit lyrics, sex, drugs, violence "
+         "or other adult themes: then leave out [PLAY], say kindly that it is not for kids, and offer something else.";
+  bool tool = schedReady();
+  if (tool) sys += " You can look up the children's school day, lessons, exams, homework and sport with get_schedule (one day) "
+                   "and get_upcoming (exams and homework in the coming days). Use them only when a child asks about school, "
+                   "lessons, exams, tests, homework, sport, activities or plans; you do not know their names or schedule otherwise. "
+                   "Tell them only the part they asked about, in your own short words, and cheer them on for exams.";
+  static const char TOOLS[] = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_schedule\",\"description\":"
+    "\"One day for the children: school hours, lessons, exams that day, homework due that day, and sport.\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+    "\"day\":{\"type\":\"string\",\"description\":\"today, tomorrow, an English weekday name (monday..sunday) or a date YYYY-MM-DD\"},"
+    "\"child\":{\"type\":\"string\",\"description\":\"the child's first name if you know who is asking; leave it out for every child\"}},"
+    "\"required\":[\"day\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"get_upcoming\",\"description\":"
+    "\"Exams and unfinished homework in the next days, including late homework. For questions like any exams this week or what homework is left.\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{"
+    "\"days\":{\"type\":\"integer\",\"description\":\"how many days ahead, 1 to 14, today counts as day 1; 7 if not said\"},"
+    "\"child\":{\"type\":\"string\",\"description\":\"the child's first name if you know who is asking; leave it out for every child\"}}}}}]";
   for (int withEffort = 1; withEffort >= 0; withEffort--) {         // older models refuse reasoning_effort: then without it
     String msgs = "\"messages\":[{\"role\":\"system\",\"content\":\"" + jsonEscape(sys) + "\"}";
     for (int i = 0; i < memCount; i++)                                // what was said before, oldest first
@@ -2977,8 +3195,32 @@ String azChatAnswer(const String& question) {
     int code = 0;
     for (int round = 0; round < 3; round++) {
       String body = "{\"model\":\"" + jsonEscape(azChat) + "\"," + msgs + "],\"max_completion_tokens\":1500";   // room for a story
+      if (tool) body += TOOLS;
       body += withEffort ? ",\"reasoning_effort\":\"low\"}" : "}";
       code = azPost("chat", "/openai/v1/chat/completions", "application/json", (uint8_t*)body.c_str(), body.length(), &reply, nullptr);
+      // run the tools the model asked for, then ask again
+      int tc = reply.indexOf("\"tool_calls\"");
+      if (code == 200 && tool && tc >= 0 && reply.indexOf("\"arguments\"", tc) >= 0) {
+        // the arguments and the id of each call, in order; every call gets its answer
+        String calls, results;
+        for (int a = reply.indexOf("\"arguments\"", tc), d = tc, n = 0; a >= 0 && n < 4; a = reply.indexOf("\"arguments\"", a + 1), n++) {
+          String args = jsonString(reply.substring(a), "arguments");
+          d = reply.indexOf("\"id\"", d + 1);
+          String id = d >= 0 ? jsonString(reply.substring(d), "id") : String("call") + n;
+          String day = jsonString(args, "day"), child = jsonString(args, "child");
+          bool upcoming = args.indexOf("\"day\"") < 0;                // get_schedule always has a day, get_upcoming never
+          int days = 7, k = args.indexOf("\"days\"");
+          if (k >= 0) { k = args.indexOf(':', k); while (k >= 0 && k < (int)args.length() && !isdigit((uint8_t)args[k])) k++; days = atoi(args.c_str() + k); }
+          String got = upcoming ? fetchUpcoming(days, child) : fetchSchedule(day, child);
+          Serial.printf("schedule: %s %s %s -> %s\n", upcoming ? "upcoming" : "day", upcoming ? String(days).c_str() : day.c_str(),
+                        child.c_str(), got.c_str());
+          calls += String(n ? "," : "") + "{\"id\":\"" + jsonEscape(id) + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                   (upcoming ? "get_upcoming" : "get_schedule") + "\",\"arguments\":\"" + jsonEscape(args) + "\"}}";
+          results += ",{\"role\":\"tool\",\"tool_call_id\":\"" + jsonEscape(id) + "\",\"content\":\"" + jsonEscape(got) + "\"}";
+        }
+        msgs += ",{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[" + calls + "]}" + results;
+        continue;
+      }
       break;
     }
     if (code == 200) {
@@ -3310,17 +3552,95 @@ struct MusicWhileTalking {
   }
 };
 
+// ---------------- Wake word: "Sophia", "Hey Buddy" or "Hey Nova" (ESP-SR WakeNet, on the clock itself) ----------------
+// A task listens to the mic all the time for the word chosen under MORE; nothing leaves the clock until it is
+// heard. Then Clocky listens hands-free, as after an answer. The task leaves the mic alone while Clocky records
+// or talks (they read it) and while the alarm rings. The models are in the "model" partition (srmodels.bin).
+static const char* const WAKE_NAMES[] = {"Off", "Sophia", "Hey Buddy", "Hey Nova"};
+static const char* const WAKE_KEYS[] = {nullptr, "sophia", "heybuddy", "heynova"};   // in the model names
+const int WAKE_CHOICES = 4;
+volatile uint8_t wakeWord = 0;                                      // the choice under MORE, saved
+volatile bool wakeAvailable = false;                                // the models are in flash: only then MORE shows the choice
+volatile bool wakeHeard = false;                                    // set by the task, taken by loop()
+volatile bool wakeHold = false, wakeIdle = true;                    // loop() wants the mic / the task is not using it
+volatile bool assistantHandsFree = false;                           // the next runAssistant() starts by listening hands-free
+uint32_t wakeCount = 0;
+float wakeLastDb = 0;
+
+void wakeTask(void*) {
+  static int16_t st[1024 * 2];                                      // stereo from the codec; the mic is the left channel
+  // an empty or never written partition (an older partition table, or no srmodels.bin flashed) means no wake word
+  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "model");
+  uint32_t count = 0;
+  if (!part || esp_partition_read(part, 0, &count, 4) != ESP_OK || count == 0 || count > 32) { wakeIdle = true; vTaskDelete(nullptr); }
+  srmodel_list_t* models = esp_srmodel_init("model");
+  if (!models || !models->num || !esp_srmodel_filter(models, ESP_WN_PREFIX, nullptr)) {
+    Serial.println("wake: no wake word models in the \"model\" partition"); wakeIdle = true; vTaskDelete(nullptr);
+  }
+  wakeAvailable = true;
+  const esp_afe_sr_iface_t* afe = nullptr;
+  esp_afe_sr_data_t* data = nullptr;
+  int16_t* mono = nullptr;
+  int loaded = 0, chunk = 0;
+  for (;;) {
+    int want = wakeWord;
+    bool hold = want == 0 || wakeHold || ringing || !audioOk;
+    if (hold || want != loaded) {
+      wakeIdle = true;
+      if (want != loaded && data) { afe->destroy(data); data = nullptr; loaded = 0; free(mono); mono = nullptr; }
+      if (hold) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
+      char* name = esp_srmodel_filter(models, ESP_WN_PREFIX, WAKE_KEYS[want]);
+      afe_config_t* cfg = afe_config_init("M", models, AFE_TYPE_SR, AFE_MODE_LOW_COST);
+      if (!name || !cfg) { Serial.printf("wake: no model for %s\n", WAKE_NAMES[want]); wakeWord = 0; if (cfg) afe_config_free(cfg); continue; }
+      cfg->wakenet_init = true; cfg->wakenet_model_name = name; cfg->wakenet_model_name_2 = nullptr;
+      cfg->wakenet_mode = DET_MODE_90;
+      cfg->aec_init = false; cfg->se_init = false; cfg->ns_init = false; cfg->vad_init = false; cfg->agc_init = false;
+      cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+      cfg->afe_perferred_core = 1; cfg->afe_perferred_priority = 1;
+      afe = esp_afe_handle_from_config(cfg);
+      data = afe ? afe->create_from_config(cfg) : nullptr;
+      afe_config_free(cfg);
+      if (!data) { Serial.printf("wake: could not start %s\n", WAKE_NAMES[want]); wakeWord = 0; continue; }
+      chunk = afe->get_feed_chunksize(data);
+      mono = (int16_t*)malloc(chunk * sizeof(int16_t));
+      loaded = want;
+      Serial.printf("wake: listening for \"%s\" (%s, %d-sample frames, free internal %u KB)\n", WAKE_NAMES[want], name, chunk,
+                    (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+    }
+    wakeIdle = false;
+    size_t got = i2s.readBytes((char*)st, min(chunk, 1024) * 4) / 4;
+    for (size_t i = 0; i < got; i++) mono[i] = st[i * 2];
+    if ((int)got < chunk) continue;                                  // a short read: wait for a whole frame
+    afe->feed(data, mono);
+    afe_fetch_result_t* r = afe->fetch(data);
+    if (r && r->wakeup_state == WAKENET_DETECTED && !wakeHold) {
+      wakeCount++; wakeLastDb = r->data_volume;
+      Serial.printf("wake: heard \"%s\" (#%u, %.0f dBFS)\n", WAKE_NAMES[loaded], (unsigned)wakeCount, r->data_volume);
+      wakeHeard = true;
+    }
+  }
+}
+
+// Clocky records or talks: the wake task lets go of the mic first
+struct WakeAway {
+  WakeAway() { wakeHold = true; for (int i = 0; i < 40 && !wakeIdle; i++) delay(5); }
+  ~WakeAway() { wakeHold = false; wakeHeard = false; }
+};
+
 void runAssistant(const char* typed, uint32_t fixedMs) {
   MusicWhileTalking music;
+  WakeAway wakeAway;
   cpuSpeed(240);                                                     // recording, TLS and playback need the speed
   netWake();                                                         // Wi-Fi connects while the question is asked
   int how = 0;
-  bool handsFree = false;
+  bool handsFree = assistantHandsFree;                               // woken by the wake word: listen at once
+  assistantHandsFree = false;
   for (int turn = 0; turn < 12; turn++) {
     if (typed) askText = typed;
     else if (handsFree) {
       int got = recordHandsFree();
       if (got < 0) { screen = SCR_CLOCK; return; }                  // cancelled by a touch
+      if (got == 0 && turn == 0) { screen = SCR_CLOCK; return; }    // woken, but nobody asked anything
       if (got == 0) break;                                          // nobody answered: show the last answer
     } else {
       listenHint = "Let go when you are done";
@@ -3490,6 +3810,7 @@ void saveMore() {
   prefs.putUChar("theme2", themeIdx); prefs.putUChar("a_snd", alarmSound);
   prefs.putFloat("vol_v", volVoice); prefs.putFloat("vol_a", volAlarm);
   prefs.putBool("auto_l", autoListen);
+  prefs.putUChar("wake_w", wakeWord);
   prefs.putUChar("dim_min", dimMin);
   prefs.putBool("p_save", powerSave);
   previewTune = -1;
@@ -3504,12 +3825,19 @@ void drawSideArrow(float cx, float cy, int dir) {
 
 void drawMore() {
   const auto L = lgfx::textdatum_t::middle_left;
-  static const char* const NAMES[7] = {"Theme", "Alarm", "Voice vol", "Alarm vol", "Listen", "Dim after", "Power"};
+  static const char* const NAMES[8] = {"Theme", "Alarm", "Voice vol", "Alarm vol", "Listen", "Dim after", "Power", "Wake word"};
   for (int i = 0; i < SW * SH; i++) FB[i] = pack(CREAM);
   rrect(0, 0, SW, 30, 0, RED);
   label("SETTINGS", 14, 16, WHITE, SMALL, L);
-  for (int r = 0; r < 7; r++) {
-    int y = 42 + r * 24;
+  const int rows = wakeAvailable ? 8 : 7, gap = wakeAvailable ? 21 : 24;   // the wake word row only with its models
+  for (int r = 0; r < rows; r++) {
+    int y = 30 + gap / 2 + r * gap;
+    if (r == 7) {
+      label(NAMES[r], 14, y, DIM, SMALL, L);
+      drawSideArrow(122, y, -1); drawSideArrow(294, y, 1);
+      label(WAKE_NAMES[wakeWord], 208, y, wakeWord ? NAVY : DIM);
+      continue;
+    }
     label(NAMES[r], 14, y, DIM, SMALL, L);
     drawSideArrow(122, y, -1);
     drawSideArrow(294, y, 1);
@@ -3718,8 +4046,9 @@ void handleCommand(char* line) {
     else if (a.startsWith("vol")) { if (a.indexOf(' ') > 0) musicSetVolume(a.substring(a.indexOf(' ') + 1).toInt() / 100.0f); }   // music vol 70
     else if (a.startsWith("list")) { for (int i = 0; i < STATION_COUNT; i++) Serial.printf("  %2d %s: %s (%s)\n", i, STATIONS[i].key, STATIONS[i].name, STATIONS[i].words); }
     else if (a.length()) musicApply(parsePlayCmd(a.c_str()), 30);          // music jazz 30 | music card shuffle | music next | music list
-    Serial.printf("music: %s%s, %d min left, volume %d%%, radio decoded %.1f s, free PSRAM %u KB\n", musicKind >= 0 ? MUSIC_NAMES[musicKind] : "off",
-                  musicHeld ? " (paused)" : "", musicMinutesLeft(), (int)lroundf(volVoice * 100), radioHead / (float)SR, (unsigned)(ESP.getFreePsram() / 1024));
+    Serial.printf("music: %s%s, %d min left, volume %d%%, buffered %.1f s, ran dry %u times, free PSRAM %u KB\n", musicKind >= 0 ? MUSIC_NAMES[musicKind] : "off",
+                  musicHeld ? " (paused)" : "", musicMinutesLeft(), (int)lroundf(volVoice * 100), (radioHead - radioTail) / (float)SR,
+                  (unsigned)radioUnderruns, (unsigned)(ESP.getFreePsram() / 1024));
   }
   else if (!strcmp(line, "wake")) { Serial.print("wake: "); Serial.println(wakeMessage(arg ? atoi(arg) : 0)); }   // what Clocky would say
   else if (!strcmp(line, "timer")) {                               // timer [minutes [what]]: set one, or list them
@@ -3732,6 +4061,21 @@ void handleCommand(char* line) {
                   netUp() ? "connected" : WiFi.getMode() == WIFI_OFF ? "off" : "connecting");
   }
   else if (!strcmp(line, "fps")) { fpsLog = !fpsLog; Serial.printf("fps log %s\n", fpsLog ? "on" : "off"); }
+  else if (!strcmp(line, "ww")) {                                   // ww [0-3]: the wake word (0 = off), and how often it was heard
+    if (arg) { wakeWord = constrain(atoi(arg), 0, WAKE_CHOICES - 1); prefs.putUChar("wake_w", wakeWord); }
+    Serial.printf("wake word: %s%s, heard %u times, last at %.0f dBFS, mic %s\n", WAKE_NAMES[wakeWord],
+                  wakeAvailable ? "" : " (no models in flash)", (unsigned)wakeCount, wakeLastDb, wakeIdle ? "free" : "in use");
+  }
+  else if (!strcmp(line, "sched")) {                                // sched [day] [child]: ask the Pi like the tool does
+    char day[24] = "today", child[24] = "";
+    if (arg) sscanf(arg, "%23s %23s", day, child);
+    Serial.printf("schedule %s: %s\n", schedReady() ? "set up" : "NOT set up", fetchSchedule(day, child).c_str());
+  }
+  else if (!strcmp(line, "upcoming")) {                             // upcoming [days] [child]: like the get_upcoming tool
+    int days = 7; char child[24] = "";
+    if (arg) sscanf(arg, "%d %23s", &days, child);
+    Serial.printf("schedule %s: %s\n", schedReady() ? "set up" : "NOT set up", fetchUpcoming(days, child).c_str());
+  }
   else if (!strcmp(line, "btn")) {                                 // watch the top button for 20 s
     Serial.printf("btn: IO%d=%d (1 = released)\n", PIN_BTN, digitalRead(PIN_BTN));
     int last = digitalRead(PIN_BTN), changes = 0;
@@ -3852,6 +4196,7 @@ void setup() {
                 audioOk ? "ok" : "NOT found", psramFound() ? "yes" : "no");
   if (audioOk) xTaskCreatePinnedToCore(audioTask, "audio", 4096, nullptr, 2, nullptr, 0);
   if (touchOk) xTaskCreatePinnedToCore(touchTask, "touch", 3072, nullptr, 3, nullptr, 0);   // after the codec: they share the bus
+  if (audioOk) xTaskCreatePinnedToCore(wakeTask, "wake", 8192, nullptr, 1, nullptr, 1);     // the wake word, beside loop()
 
   // Wi-Fi: what was set up from the phone, else what config.h says
   setenv("TZ", TZ_INFO, 1); tzset();
@@ -3867,12 +4212,14 @@ void setup() {
   radioStation = constrain((int)prefs.getChar("stn", -1), -1, STATION_COUNT - 1); localShuffle = prefs.getBool("shuf", false);
   listenerAges = prefs.getString("ages", "");
   remLoad();
+  schedUrl = prefs.getString("sc_url", ""); schedToken = prefs.getString("sc_tok", "");
   volVoice = prefs.getFloat("vol_v", VOLUME_MAX); volAlarm = prefs.getFloat("vol_a", VOLUME_MAX);
   // "theme2" since the list shrank to two; an old choice of Pixel jump (then number 5) is kept
   themeIdx = prefs.isKey("theme2") ? prefs.getUChar("theme2", 0) : (prefs.getUChar("theme", 0) == 5 ? THEME_PIXEL : 0);
   themeIdx = constrain(themeIdx, 0, THEME_COUNT - 1);
   alarmSound = min((int)prefs.getUChar("a_snd", 0), TUNE_COUNT);
   autoListen = prefs.getBool("auto_l", true);
+  wakeWord = min((int)prefs.getUChar("wake_w", 0), WAKE_CHOICES - 1);   // the wake word: off until chosen under MORE
   dimMin = prefs.getUChar("dim_min", 5);
   powerSave = prefs.getBool("p_save", false);
   wakeWords = prefs.getString("a_words", wakeWords);
@@ -3972,6 +4319,19 @@ void loop() {
 
   bool redraw = tap || repeat || shortPress || longPress;
   uint32_t frameMs = 66;
+
+  // heard on the clock (also dimmed or asleep), Clocky's answer or the MUSIC screen
+  if (wakeHeard) {
+    wakeHeard = false;
+    if ((screen == SCR_CLOCK || screen == SCR_ANSWER || screen == SCR_MUSIC) && !ringing && azReady()) {
+      lastInputMs = ms; if (night) boostUntilMs = ms + 10000;
+      lcd.setBrightness(powerSave ? BRIGHT_SAVE : BRIGHT_DAY); lastBright = -1;   // the face must show
+      beep(1700);
+      assistantHandsFree = true;
+      runAssistant(nullptr, 0);
+      return;
+    }
+  }
 
   switch (screen) {
     case SCR_CLOCK: {
@@ -4145,8 +4505,9 @@ void loop() {
     case SCR_MORE: {
       int dir = (tx >= 100 && tx < 146) ? -1 : (tx >= 270) ? 1 : 0;
       if (tap && dir && ty >= 30 && ty < 198) {
-        int row = (ty - 30) / 24;
-        if (row == 0) themeIdx = (themeIdx + dir + THEME_COUNT) % THEME_COUNT;
+        int row = (ty - 30) / (wakeAvailable ? 21 : 24);              // the same rows as drawMore()
+        if (row == 7 && wakeAvailable) wakeWord = (wakeWord + dir + WAKE_CHOICES) % WAKE_CHOICES;
+        else if (row == 0) themeIdx = (themeIdx + dir + THEME_COUNT) % THEME_COUNT;
         else if (row == 1) {
           alarmSound = (alarmSound + dir + TUNE_COUNT + 1) % (TUNE_COUNT + 1);
           if (alarmSound == SOUND_VOICE && !azSetUp())                // no assistant: skip its voice
@@ -4197,6 +4558,7 @@ void loop() {
   if (tOk && t.tm_sec != lastSec) { lastSec = t.tm_sec; if (screen == SCR_CLOCK) redraw = true; }
   musicService();
   uint32_t idleMhz = screen == SCR_CLOCK && !ringing && frameMs != 0 && !portal && !settingsOn && !musicUsesRing(musicKind) ? 80 : 240;
+  if (wakeWord && wakeAvailable) idleMhz = 240;                                      // the wake word cannot keep up at 80 MHz
   cpuSpeed(idleMhz);
 
   // ---- draw ----
