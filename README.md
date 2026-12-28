@@ -149,6 +149,36 @@ Animations longer than 48 frames are thinned out, and more if everything togethe
 - The board has no clock battery. With Wi-Fi set up, the clock fetches the time and date at every start; without it you set them by hand after every restart.
 - From 22:00 to 07:00 the screen dims and shows only the time and the alarm time on black. A tap brings the full clock back for 10 seconds.
 
+## Family schedule (optional)
+
+Clocky can answer "What do I have tomorrow?", "Any exams this week?" or "What homework is left?" from a schedule kept on another computer on your home network, such as a Raspberry Pi. That computer serves:
+
+- `GET /clocky/schedule?day=<today|tomorrow|monday..sunday|YYYY-MM-DD>&child=<name, optional>`: one day as short plain text: school hours, lessons, exams that day, homework due that day, sport
+- `GET /clocky/upcoming?days=<1-14>&child=<name, optional>`: exams and unfinished homework in the coming days
+- `GET /clocky/kids`: the children's names
+
+All require the header `X-Clocky-Token`. Enter the address (e.g. `http://pi.local:8080`) and the token on the clock's settings page.
+
+Clocky only asks for the schedule when a child asks about school, lessons, exams, homework, sport or plans: the chat model gets the `get_schedule` and `get_upcoming` tools and calls them when it needs them. The names and the schedule are not sent to Azure otherwise. If speech-to-text misspells a name (Sarah for Sara), the clock retries with the closest known name. If that computer is off, Clocky says it can't check right now.
+
+Over USB serial, `sched tomorrow Sara` and `upcoming 7 Omar` fetch what the tools would get.
+
+## Home music (optional)
+
+With the same address and token, the clock also plays the family's songs from that computer. Ask Clocky for a singer or a song ("play Tyla") or for "the family's songs": the clock asks `GET /clocky/music/search?q=<words>` first, then `/clocky/yt/search` (YouTube), then Radio Browser, and plays what it finds one song after another through `/clocky/music/stream?id=` or `/clocky/yt/stream?id=` (MP3, mono 16 kHz). `<` and `>` step through the songs, and the music bar shows the title. Every request carries `X-Clocky-Mode: kid`, so that computer applies its rules for children (YouTube only after its suitability check). Clocky itself turns down songs that are not suitable for the ages on the settings page.
+
+Over USB serial, `music tyla` and `music home` test it.
+
+## Wake word (optional)
+
+Say a wake word instead of holding the screen: "Hey Buddy, play some music". The clock listens for it itself (Espressif's ESP-SR WakeNet, nothing leaves the clock until the word is heard), beeps, and Clocky listens hands-free for the question. The free words are **Sophia**, **Hey Buddy** and **Hey Nova**; a word of your own ("Hi Clocky") would have to be trained by Espressif.
+
+1. Run `python firmware/tools/make_wake_models.py`. It downloads Espressif's esp-sr models once (about 190 MB) and writes `firmware/tools/srmodels.bin`.
+2. Flash it to the `model` partition from `partitions.csv`: `python -m esptool --chip esp32s3 -p COM5 write-flash 0xE20000 firmware/tools/srmodels.bin` (your port). The partition table must be the one in this folder; an upload from the Arduino IDE or `arduino-cli` writes it.
+3. Restart the clock, tap it, then **MORE**: a new last row, **Wake word**, picks Off, Sophia, Hey Buddy or Hey Nova. Without the models the row is not there.
+
+While a word is chosen the processor stays at full speed (the power saver's 80 MHz is too slow to listen), and the clock does not listen while Clocky talks or the alarm rings. Over loud music the speaker drowns the word; the music bar or the top button work then. Over USB serial, `ww` shows the word and how often it was heard, `ww 2` chooses one.
+
 ## The alarm
 
 The tunes (Sunrise, Bells, Bounce, Gentle) play on soft bells, start quietly and get louder over 30 seconds. With **Clocky's voice** as the alarm sound, Clocky says something new every 15 seconds or so between the tunes: first a cheerful good morning with the day and the weather, then playful nudges, then more insistent ones. The wake-up words on the settings page are worked into what it says. If nobody stops the alarm within 10 minutes (`RING_TIMEOUT_MIN`), it snoozes for 5 minutes and rings again, up to three times.
