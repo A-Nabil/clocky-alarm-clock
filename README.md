@@ -162,6 +162,7 @@ Tap the clock, then **MUSIC**, or just ask Clocky ("play rain sounds for 20 minu
 - **Lullaby:** a music box playing Brahms' Lullaby and Twinkle, Twinkle, Little Star, with slow quiet notes in between.
 - **Rain, Ocean, Noise:** made on the clock itself, so they work without Wi-Fi.
 - **Stop after** 15, 30, 45, 60 or 90 minutes; the last minute fades out. A short press on the top button stops the music, and so does the alarm. While Clocky listens or talks, the music waits.
+- **PAUSE / PLAY** holds the music where it is (the sleep timer waits too); the radio picks up again after a pause. **-** and **+** change the volume in steps of 10 %; it is the same volume as Clocky's voice (MORE > Voice). Over USB serial: `music pause`, `music resume`, `music vol 70`.
 
 Ask Clocky for a **bedtime story** and it makes one up and reads it slowly, then stays quiet. Put the listeners' ages on the settings page ("Ages of the children who listen") so the stories suit them; without it they are written for about 10 to 14.
 

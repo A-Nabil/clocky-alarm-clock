@@ -606,6 +606,7 @@ volatile int alarmSound = 0;
 volatile bool ringMute = false;            // the tune pauses while Clocky speaks
 volatile int musicKind = -1;               // the music playing (MUSIC_...), -1 = none
 volatile bool musicPause = false;          // Clocky is listening or talking: the music waits
+volatile bool musicHeld = false;           // PAUSE on the MUSIC screen: the music waits where it is
 bool musicAmp = false;                     // the amplifier is on for the music
 
 // Soft bells for the alarm tunes: each note rings on and dies away while the next one
@@ -689,7 +690,7 @@ void audioTask(void*) {
       else bellsQuiet();                                            // stopped, or Clocky's turn to speak
       while (ringing && ringMute) vTaskDelay(pdMS_TO_TICKS(20));
       if (!ringing) { bellsQuiet(); silence(40); digitalWrite(PIN_AMP_EN, HIGH); }
-    } else if (musicKind >= 0 && !musicPause) {
+    } else if (musicKind >= 0 && !musicPause && !musicHeld) {
       if (!musicAmp) { digitalWrite(PIN_AMP_EN, LOW); musicAmp = true; }
       musicBlock();
     } else {
@@ -916,8 +917,10 @@ void musicStart(int kind, int minutes) {
   localStatus[0] = 0;
   musicEndMs = millis() + constrain(minutes, 1, 180) * 60000UL;
   musicKind = constrain(kind, 0, MUSIC_KINDS - 1);
+  musicHeld = false;
 }
-void musicStop() { musicKind = MUSIC_OFF; rbWanted = false; rbStartMinutes = 0; }
+void musicStop() { musicKind = MUSIC_OFF; musicHeld = false; rbWanted = false; rbStartMinutes = 0; }
+void musicSetVolume(float v) { volVoice = constrain(lroundf(v * 10), 0L, 10L) / 10.0f; prefs.putFloat("vol_v", volVoice); }   // steps of 10 %, the voice's volume too
 int musicMinutesLeft() { return musicKind < 0 ? 0 : (int)((musicEndMs - millis() + 59999) / 60000); }
 
 // ---- search for a station by genre or name on Radio Browser, in a task (never on loop()) ----
@@ -1282,6 +1285,10 @@ void musicBlock() {
 
 // the loop starts the radio's task when the radio is chosen
 void musicService() {
+  static uint32_t lastMs = 0;                                       // the sleep timer stands still while paused
+  uint32_t now = millis();
+  if (musicHeld && musicKind >= 0) musicEndMs += now - lastMs;
+  lastMs = now;
   if (rbStartMinutes > 0) { int m = rbStartMinutes; rbStartMinutes = 0; musicStart(MUSIC_RADIO, m); }   // a search finished
   int kind = musicKind;
   if (musicUsesRing(kind) && !radioTaskOn) {                        // one task at a time feeds the ring buffer
@@ -1316,7 +1323,9 @@ Btn musicBtn(int k) { return Btn{12 + (k % 3) * 102, 34 + (k / 3) * 44, 94, 38};
 Btn musicTimeBtn(int k) { return Btn{14 + k * 60, 172, 52, 26}; }
 // the row under the sounds: previous / name / (shuffle) / next, for the station or the track
 const Btn B_MUSIC_PREV = {12, 122, 40, 32}, B_MUSIC_SHUF = {214, 122, 54, 32}, B_MUSIC_NEXT = {272, 122, 36, 32};
-const Btn B_MUSIC_STOP = {12, 202, 140, 34}, B_MUSIC_DONE = {168, 202, 140, 34};
+// the bottom row: pause / play, stop, volume down and up, done
+const Btn B_MUSIC_PAUSE = {12, 202, 70, 34}, B_MUSIC_STOP = {88, 202, 64, 34};
+const Btn B_MUSIC_VDN = {158, 202, 36, 34}, B_MUSIC_VUP = {200, 202, 36, 34}, B_MUSIC_DONE = {242, 202, 66, 34};
 
 void drawMusic() {
   const auto L = lgfx::textdatum_t::middle_left;
@@ -1324,7 +1333,8 @@ void drawMusic() {
   rrect(0, 0, SW, 30, 0, RED);
   label("MUSIC", 14, 16, WHITE, SMALL, L);
   char b[32];
-  if (musicKind >= 0) { snprintf(b, sizeof(b), "%s, %d min left", MUSIC_NAMES[musicKind], musicMinutesLeft()); label(b, 306, 16, WHITE, SMALL, lgfx::textdatum_t::middle_right); }
+  if (musicKind >= 0 && musicHeld) { snprintf(b, sizeof(b), "%s, paused", MUSIC_NAMES[musicKind]); label(b, 306, 16, WHITE, SMALL, lgfx::textdatum_t::middle_right); }
+  else if (musicKind >= 0) { snprintf(b, sizeof(b), "%s, %d min left", MUSIC_NAMES[musicKind], musicMinutesLeft()); label(b, 306, 16, WHITE, SMALL, lgfx::textdatum_t::middle_right); }
   for (int k = 0; k < MUSIC_KINDS; k++) {
     Btn r = musicBtn(k);
     bool on = musicKind == k;
@@ -1346,6 +1356,8 @@ void drawMusic() {
     }
   }
   label("Stop after (minutes)", 14, 162, DIM, SMALL, L);
+  snprintf(b, sizeof(b), "Vol %d%%", (int)lroundf(volVoice * 100));
+  label(b, 306, 162, DIM, SMALL, lgfx::textdatum_t::middle_right);
   for (int k = 0; k < 5; k++) {
     Btn r = musicTimeBtn(k);
     bool on = musicTimeIdx == k;
@@ -1353,8 +1365,15 @@ void drawMusic() {
     snprintf(b, sizeof(b), "%d", MUSIC_TIMES[k]);
     label(b, r.x + r.w / 2, r.y + r.h / 2, on ? WHITE : NAVY);
   }
-  pill(B_MUSIC_STOP.x, B_MUSIC_STOP.y, B_MUSIC_STOP.w, B_MUSIC_STOP.h, musicKind >= 0 ? RED : SAND, 0);
-  label("STOP", B_MUSIC_STOP.x + B_MUSIC_STOP.w / 2, B_MUSIC_STOP.y + 20, musicKind >= 0 ? WHITE : DIM);
+  bool on = musicKind >= 0;
+  pill(B_MUSIC_PAUSE.x, B_MUSIC_PAUSE.y, B_MUSIC_PAUSE.w, B_MUSIC_PAUSE.h, on ? (musicHeld ? GREEN : NAVY) : SAND, 0);
+  label(musicHeld ? "PLAY" : "PAUSE", B_MUSIC_PAUSE.x + B_MUSIC_PAUSE.w / 2, B_MUSIC_PAUSE.y + 20, on ? WHITE : DIM);
+  pill(B_MUSIC_STOP.x, B_MUSIC_STOP.y, B_MUSIC_STOP.w, B_MUSIC_STOP.h, on ? RED : SAND, 0);
+  label("STOP", B_MUSIC_STOP.x + B_MUSIC_STOP.w / 2, B_MUSIC_STOP.y + 20, on ? WHITE : DIM);
+  pill(B_MUSIC_VDN.x, B_MUSIC_VDN.y, B_MUSIC_VDN.w, B_MUSIC_VDN.h, SAND, 0);
+  label("-", B_MUSIC_VDN.x + B_MUSIC_VDN.w / 2, B_MUSIC_VDN.y + 18, NAVY, MEDIUM);
+  pill(B_MUSIC_VUP.x, B_MUSIC_VUP.y, B_MUSIC_VUP.w, B_MUSIC_VUP.h, SAND, 0);
+  label("+", B_MUSIC_VUP.x + B_MUSIC_VUP.w / 2, B_MUSIC_VUP.y + 18, NAVY, MEDIUM);
   pill(B_MUSIC_DONE.x, B_MUSIC_DONE.y, B_MUSIC_DONE.w, B_MUSIC_DONE.h, NAVY, 0);
   label("DONE", B_MUSIC_DONE.x + B_MUSIC_DONE.w / 2, B_MUSIC_DONE.y + 20, WHITE);
 }
@@ -3624,6 +3643,7 @@ void handleCommand(char* line) {
     else if (!strcmp(arg, "portal")) { screen = SCR_WIFI; startPortal(); }
     else if (!strcmp(arg, "settings")) { screen = SCR_WIFI; startSettings(); }
     else if (!strcmp(arg, "ring")) startRinging();
+    else if (!strcmp(arg, "music")) { screen = SCR_MUSIC; lastInputMs = millis(); }
     else { if (screen == SCR_RING) stopRinging(false);
            if (portal) stopPortal();
            if (settingsOn) stopSettings();
@@ -3665,10 +3685,13 @@ void handleCommand(char* line) {
   else if (!strcmp(line, "music")) {                               // music [radio|jazz|classical|...|lullaby|rain|ocean|noise|card|next|prev|shuffle|list|stop] [minutes]
     String a = arg ? arg : ""; a.toLowerCase();
     if (a.startsWith("stop")) musicStop();
+    else if (a.startsWith("pause")) musicHeld = musicKind >= 0;
+    else if (a.startsWith("resume")) musicHeld = false;
+    else if (a.startsWith("vol")) { if (a.indexOf(' ') > 0) musicSetVolume(a.substring(a.indexOf(' ') + 1).toInt() / 100.0f); }   // music vol 70
     else if (a.startsWith("list")) { for (int i = 0; i < STATION_COUNT; i++) Serial.printf("  %2d %s: %s (%s)\n", i, STATIONS[i].key, STATIONS[i].name, STATIONS[i].words); }
     else if (a.length()) musicApply(parsePlayCmd(a.c_str()), 30);          // music jazz 30 | music card shuffle | music next | music list
-    Serial.printf("music: %s, %d min left, radio decoded %.1f s, free PSRAM %u KB\n", musicKind >= 0 ? MUSIC_NAMES[musicKind] : "off",
-                  musicMinutesLeft(), radioHead / (float)SR, (unsigned)(ESP.getFreePsram() / 1024));
+    Serial.printf("music: %s%s, %d min left, volume %d%%, radio decoded %.1f s, free PSRAM %u KB\n", musicKind >= 0 ? MUSIC_NAMES[musicKind] : "off",
+                  musicHeld ? " (paused)" : "", musicMinutesLeft(), (int)lroundf(volVoice * 100), radioHead / (float)SR, (unsigned)(ESP.getFreePsram() / 1024));
   }
   else if (!strcmp(line, "wake")) { Serial.print("wake: "); Serial.println(wakeMessage(arg ? atoi(arg) : 0)); }   // what Clocky would say
   else if (!strcmp(line, "timer")) {                               // timer [minutes [what]]: set one, or list them
@@ -4075,6 +4098,9 @@ void loop() {
         if (hit(B_MUSIC_NEXT, tx, ty)) { musicStep(1); beep(1700); }
         if (musicKind == MUSIC_LOCAL && hit(B_MUSIC_SHUF, tx, ty)) { musicSetShuffle(!localShuffle); beep(1700); }
         if (hit(B_MUSIC_STOP, tx, ty)) { musicStop(); beep(900); }
+        if (musicKind >= 0 && hit(B_MUSIC_PAUSE, tx, ty)) { musicHeld = !musicHeld; beep(1700); }
+        if (hit(B_MUSIC_VDN, tx, ty)) { musicSetVolume(volVoice - 0.1f); beep(1700); }
+        if (hit(B_MUSIC_VUP, tx, ty)) { musicSetVolume(volVoice + 0.1f); beep(1700); }
       }
       if ((tap && hit(B_MUSIC_DONE, tx, ty)) || shortPress || ms - lastInputMs > 30000) { screen = SCR_CLOCK; beep(1300); }
       frameMs = 1000;
