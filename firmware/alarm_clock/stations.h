@@ -26,7 +26,7 @@ static const Station STATIONS[] = {
   {"quranmix","Quran (mixed reciters)","quran koran reciters",            "https://qurango.net/radio/mix"},
   {"fairuz",  "Fairuz",                "arabic fairuz arab",              "https://stream.zeno.fm/xkhnk4vee18uv"},
   {"kulthum", "Umm Kulthum",           "arabic kulthum classic-arabic",   "https://stream.zeno.fm/zsgrfxg71s8uv"},
-  {"aswat",   "Aswat FM (Arabic pop)", "arabic pop aswat",                "https://broadcast.ice.infomaniak.ch/aswat-high.mp3"},
+  {"aswat",   "Aswat FM (Arabic pop)", "arabic pop aswat",                "https://aswat.ice.infomaniak.ch/aswat-high.mp3"},
   {"folk",    "Folk Forward",          "folk acoustic",                   "http://ice1.somafm.com/folkfwd-128-mp3"},
   {"rp",      "Radio Paradise",        "paradise rock eclectic",          "http://stream.radioparadise.com/mp3-128"},
 };

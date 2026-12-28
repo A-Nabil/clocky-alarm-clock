@@ -996,7 +996,8 @@ void radioTask(void*) {
   while (musicKind == MUSIC_RADIO) {
     bool ok = false;
     uint32_t gen = radioGen;
-    String url = rbActive ? rbUrl : radioStation >= 0 && radioStation < STATION_COUNT ? String(STATIONS[radioStation].url) : radioUrl;
+    bool searched = rbActive;                                       // playing what a station search found
+    String url = searched ? rbUrl : radioStation >= 0 && radioStation < STATION_COUNT ? String(STATIONS[radioStation].url) : radioUrl;
     {
       NetUse use;                                                   // keeps Wi-Fi on while it plays
       if (netUp()) {
@@ -1026,9 +1027,14 @@ void radioTask(void*) {
         }
       }
     }
-    if (!ok && ++fails >= 2 && musicKind == MUSIC_RADIO) {         // no Wi-Fi or no station: the ocean instead
-      Serial.println("radio: no stream, playing the ocean instead");
-      musicKind = MUSIC_OCEAN;
+    if (!ok && ++fails >= 2 && musicKind == MUSIC_RADIO) {
+      if (searched && rbActive && gen == radioGen) {                // the station a search found does not play: the usual one instead
+        Serial.println("radio: the station found does not play, the usual one instead");
+        rbActive = false; fails = 0; radioGen++;
+      } else {                                                      // no Wi-Fi or no station: the ocean instead
+        Serial.println("radio: no stream, playing the ocean instead");
+        musicKind = MUSIC_OCEAN;
+      }
     }
     if (musicKind == MUSIC_RADIO) vTaskDelay(pdMS_TO_TICKS(2000));  // dropped: try again
   }
@@ -2826,6 +2832,9 @@ int azPost(const char* what, const String& path, const char* type, uint8_t* body
   client.useBuiltinCACertBundle();                                  // checks the server's certificate
   HTTPClient http;
   http.setTimeout(30000);
+  // HTTP/1.0: the reply comes without chunks. HTTPClient reads a chunked reply's chunk sizes with a loop that
+  // never yields; while Azure is still making the speech it spins on core 0 and the task watchdog restarts the clock
+  http.useHTTP10(true);
   if (!http.begin(client, azEndpoint + path)) return -1;
   http.addHeader("api-key", azKey);
   http.addHeader("Content-Type", type);
@@ -3062,6 +3071,7 @@ bool azFetchSpeechLocked(const String& text, bool story) {
   http.addHeader("Content-Type", "application/ssml+xml");
   http.addHeader("X-Microsoft-OutputFormat", "raw-16khz-16bit-mono-pcm");
   http.setUserAgent("alarm-clock");
+  http.useHTTP10(true);                                             // no chunks: see azPost
   int code = http.POST((uint8_t*)ssml.c_str(), ssml.length());
   if (code == 200) http.writeToStream(speech);
   else Serial.printf("Azure Speech: HTTP %d %s\n", code, http.getString().substring(0, 300).c_str());
