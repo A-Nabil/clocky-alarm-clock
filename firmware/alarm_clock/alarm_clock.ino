@@ -1378,6 +1378,34 @@ void drawMusic() {
   label("DONE", B_MUSIC_DONE.x + B_MUSIC_DONE.w / 2, B_MUSIC_DONE.y + 20, WHITE);
 }
 
+// ---- the music bar: over the bottom of every clock face while music plays ----
+// what plays (a tap opens the MUSIC screen), volume down and up, pause / play, stop. At the top on the
+// faces that have buttons or digits at the bottom (the Pomodoro's START, the flip clock's seconds)
+enum { BAR_NAME, BAR_VDN, BAR_VUP, BAR_PAUSE, BAR_STOP, BAR_ALL };
+Btn barBtn(int k) {
+  int y = themeIdx == THEME_POMO || themeIdx == THEME_FLIP ? 2 : 198;
+  static const int X[] = {6, 150, 190, 230, 270, 314};
+  return k == BAR_ALL ? Btn{6, y, 308, 38} : Btn{X[k], y, X[k + 1] - X[k], 38};
+}
+
+void drawMusicBar() {
+  Btn b = barBtn(BAR_ALL);
+  pill(b.x, b.y, b.w, b.h, NAVY, 96);
+  const char* name = musicKind == MUSIC_RADIO ? radioStationName()
+                   : musicKind == MUSIC_LOCAL && localTitle[0] ? localTitle : MUSIC_NAMES[musicKind];
+  char nb[15]; snprintf(nb, sizeof(nb), "%s", name);                // the bar is narrow
+  char* paren = strstr(nb, " ("); if (paren) *paren = 0;            // "Groove Salad (chill)": the name is enough
+  const int cy = b.y + 19;
+  label(nb, 22, cy, musicHeld ? GREY : WHITE, SMALL, lgfx::textdatum_t::middle_left);
+  label("-", barBtn(BAR_VDN).x + 20, cy - 2, WHITE, MEDIUM);
+  label("+", barBtn(BAR_VUP).x + 20, cy - 1, WHITE, MEDIUM);
+  int cx = barBtn(BAR_PAUSE).x + 20;
+  if (musicHeld) fb.fillTriangle(cx - 5, cy - 8, cx - 5, cy + 8, cx + 8, cy, c888(WHITE));   // play
+  else { fb.fillRect(cx - 7, cy - 8, 5, 16, c888(WHITE)); fb.fillRect(cx + 2, cy - 8, 5, 16, c888(WHITE)); }   // pause
+  cx = barBtn(BAR_STOP).x + 20;
+  fb.fillRect(cx - 7, cy - 7, 14, 14, c888(RED));                   // stop
+}
+
 // Runs in its own task (wxWorker), never on loop(): the Wi-Fi wait and the request can take 16 s.
 // The task only writes wxNew; loop() copies it into `wx` once wxDone is set, so `wx` is never torn.
 Weather wxNew = {false, -1, 0, 0, 0, 0};
@@ -3960,6 +3988,14 @@ void loop() {
       if (mine && touch && heldMs > 600 && azReady() && !(night && ms > boostUntilMs)) { beep(1700); runAssistant(nullptr, 0); break; }
       if (mine && touchUp && heldMs < 600) {
         if (night && ms > boostUntilMs) boostUntilMs = ms + 10000;
+        else if (musicKind >= 0 && hit(barBtn(BAR_ALL), tx, ty)) {   // the music bar
+          if (hit(barBtn(BAR_NAME), tx, ty)) { screen = SCR_MUSIC; lastInputMs = ms; beep(); break; }
+          if (hit(barBtn(BAR_VDN), tx, ty)) musicSetVolume(volVoice - 0.1f);
+          else if (hit(barBtn(BAR_VUP), tx, ty)) musicSetVolume(volVoice + 0.1f);
+          else if (hit(barBtn(BAR_PAUSE), tx, ty)) musicHeld = !musicHeld;
+          else musicStop();
+          beep(1700);
+        }
 #ifdef HAS_CHARACTER
         else if ((themeIdx == 0 || themeIdx == THEME_PIXEL || themeIdx == THEME_BLOCK || themeIdx == THEME_SKY) &&   // the others have no character
                  hit(themeIdx == THEME_SKY ? B_CHAR_SKY : (themeIdx == THEME_PIXEL || themeIdx == THEME_BLOCK) ? B_CHAR_LOW : B_CHAR_MID, tx, ty)) {   // next character, then none
@@ -4185,6 +4221,7 @@ void loop() {
       else if (themeIdx == THEME_NIXIE) drawClockNixie(tOk ? &t : nullptr, ms);
       else if (themeIdx != THEME_SKY) drawClockDark(tOk ? &t : nullptr, night, ms);
       else                  drawClock(tOk ? &t : nullptr, night, golden, ms);
+      if (musicKind >= 0 && !(night && ms > boostUntilMs)) drawMusicBar();   // not on the dark night face
     }
     else if (screen == SCR_SET)  drawSet();
     else if (screen == SCR_CAL)  drawCal(ms);
